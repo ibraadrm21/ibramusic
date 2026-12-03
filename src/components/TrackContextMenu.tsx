@@ -32,6 +32,7 @@ interface TrackContextMenuProps {
   onRemoveFromPlaylist?: () => void;
   onPlayNext?: () => void;
   onWrongSong?: () => void;
+  wrongSongInRoom?: boolean;
   onSelect?: () => void;
 }
 
@@ -62,6 +63,7 @@ export const TrackContextMenu: React.FC<TrackContextMenuProps> = ({
   onRemoveFromPlaylist,
   onPlayNext,
   onWrongSong,
+  wrongSongInRoom,
   onSelect
 }) => {
   const { language } = useLanguage();
@@ -418,15 +420,21 @@ export const TrackContextMenu: React.FC<TrackContextMenuProps> = ({
       {onWrongSong && (
         <button
           type="button"
-          aria-haspopup="dialog"
+          disabled={wrongSongInRoom}
+          aria-haspopup={wrongSongInRoom ? undefined : "dialog"}
           onClick={() => {
             onWrongSong();
             onClose();
           }}
-          className="w-full px-4 py-2.5 text-left flex items-center gap-2.5 hover:bg-white/5 hover:text-white transition-all"
+          className="w-full px-4 py-2.5 text-left flex items-center gap-2.5 enabled:hover:bg-white/5 enabled:hover:text-white disabled:text-gray-400 disabled:cursor-not-allowed transition-all"
         >
           <CircleHelp aria-hidden="true" className="w-4 h-4 text-gray-400" />
-          {copy("¿Canción incorrecta?", "Wrong song?", "Abesti okerra?")}
+          <span>
+            {copy("¿Canción incorrecta?", "Wrong song?", "Abesti okerra?")}
+            {wrongSongInRoom && <span className="block text-[11px]">
+              {copy("Sal de la sala para cambiar la fuente", "Leave the room to change the source", "Irten gelatik iturria aldatzeko")}
+            </span>}
+          </span>
         </button>
       )}
       {onShare && <button

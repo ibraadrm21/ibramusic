@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { Music2, Play, AlertCircle, Link2, Copy, Users, Shield, ExternalLink, RotateCw } from "lucide-react";
 import { Modal } from "./Modal";
 import { supabase } from "../services/supabaseClient";
-import { loadSharedPlaylist, shareableTracks, sharedPlaylistUrl, shareTable, updateSharedPlaylist, type SharedPlaylist, type Visibility } from "../services/playlistSharing";
+import { neonAuth } from "../services/accountAuth";
+import { loadSharedPlaylist, neonShare, shareableTracks, sharedPlaylistUrl, shareTable, updateSharedPlaylist, type SharedPlaylist, type Visibility } from "../services/playlistSharing";
 import type { Playlist } from "../services/librarySync";
 import type { Track } from "../services/musicApi";
 
@@ -24,19 +25,28 @@ export function SharePlaylistManager({ playlist, account, onClose }: { playlist:
   useEffect(() => {
     let active = true;
     setLoadState("loading");
-    void supabase.from(shareTable).select("id,visibility").eq("playlist_id", playlist.id).eq("owner_id", account).maybeSingle()
+    const read = neonAuth
+      ? neonShare<Share | null>("manage", { playlist: playlist.id }).then(data => ({ data, error: null }))
+      : supabase.from(shareTable).select("id,visibility").eq("playlist_id", playlist.id).eq("owner_id", account).maybeSingle();
+    void read
       .then(({ data, error }) => {
         if (!active) return;
         if (error) setLoadState(error.code === "PGRST205" || error.code === "42P01" ? "unavailable" : "error");
         else { setShare(data as Share | null); setLoadState("ready"); }
-      });
+      }).then(undefined, () => { if (active) setLoadState("error"); });
     return () => { active = false; };
   }, [playlist.id, account, loadAttempt]);
 
   async function changeVisibility(visibility: Visibility) {
     setBusy(true);
     try {
-      const updated = share
+      const updated = neonAuth ? {
+        data: share
+          ? await neonShare<Share>("visibility", { id: share.id }, { visibility })
+          : await neonShare<Share>("create", {}, { playlistId: playlist.id, visibility, name: playlist.name,
+              tracks: shareableTracks(playlist.tracks), cover: playlist.coverUrl ?? "" }),
+        error: null,
+      } : share
         ? await supabase.from(shareTable).update({ visibility }).eq("id", share.id).select("id,visibility").single()
         : await supabase.from(shareTable).insert({ playlist_id: playlist.id, visibility, name: playlist.name,
             tracks: shareableTracks(playlist.tracks), cover_url: playlist.coverUrl ?? "" }).select("id,visibility").single();
@@ -54,8 +64,11 @@ export function SharePlaylistManager({ playlist, account, onClose }: { playlist:
     if (!share || !email.includes("@")) return;
     setBusy(true);
     try {
-      const result = await supabase.rpc("ibramusic_manage_editor", { token: share.id, email_address: email.trim(), allow_access: allow });
-      if (result.error) throw result.error;
+      if (neonAuth) await neonShare("editor", { id: share.id }, { email, allow });
+      else {
+        const result = await supabase.rpc("ibramusic_manage_editor", { token: share.id, email_address: email.trim(), allow_access: allow });
+        if (result.error) throw result.error;
+      }
       setMessage(allow ? "Permiso añadido. Envía el enlace de la lista a la persona invitada." : "Permiso retirado.");
       setEmail("");
     } catch {
@@ -99,8 +112,14 @@ export function SharePlaylistManager({ playlist, account, onClose }: { playlist:
             <button type="button" className={shareAction + " !text-red-400 hover:bg-red-500/10"} disabled={busy} onClick={() => {
               if (!window.confirm("¿Revocar el enlace y todos los permisos de esta copia?")) return;
               setBusy(true);
-              void supabase.from(shareTable).delete().eq("id", share.id)
-                .then(({ error }) => { setBusy(false); setMessage(error ? "No se pudo revocar." : "Enlace y permisos revocados."); if (!error) setShare(null); });
+              const revoke = neonAuth
+                ? neonShare("revoke", { id: share.id }, {}).then(() => ({ error: null }))
+                : supabase.from(shareTable).delete().eq("id", share.id);
+              void revoke.then(({ error }) => {
+                setBusy(false);
+                setMessage(error ? "No se pudo revocar." : "Enlace y permisos revocados.");
+                if (!error) setShare(null);
+              }).then(undefined, () => { setBusy(false); setMessage("No se pudo revocar."); });
             }}>Revocar enlace</button>
           </div>}
         </div>

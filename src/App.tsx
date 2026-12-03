@@ -10,17 +10,17 @@ import {
   User, Globe, Lock, Link, Music2, Mic2, Waves, Zap, CloudRain, Flame, Moon, Star,
   CheckCircle2, RotateCw, Disc, Folder, PanelRight, Maximize2, Pin, PinOff, Pencil, Image, FileDown
 } from "lucide-react";
-import { AudioProvider, useAudio, useAudioProgress, invalidateTrackResolution } from "./context/AudioContext";
+import { AudioProvider, useAudio, useAudioProgress, invalidateTrackResolution, type SavedPlaybackQueue } from "./context/AudioContext";
 import { readTrackVersionPreference, readTrackVersionPreferences, saveTrackVersionPreferences, trackVersionId } from "./services/explicitPreferences";
 import { downloadService } from "./services/downloadService";
 import Sidebar from "./components/Sidebar";
 import { buildShareLink, readMediaRoute, resolveSharedTrack } from "./services/links";
-import { localDate, statsFor } from "./services/listeningHistory";
+import { localDate, packListeningArchive, statsFor } from "./services/listeningHistory";
 import { downloadFile, exportPlaylist, parsePlaylistBackup } from "./services/libraryFiles";
 import { localized, useLanguage } from "./context/LanguageContext";
 import { measure } from "./services/metrics";
 import { Modal } from "./components/Modal";
-import { shareableTracks } from "./services/playlistSharing";
+import { neonShare, shareableTracks, type SharedPlaylist } from "./services/playlistSharing";
 import { SearchField } from "./components/SearchField";
 import { normalizeSearch, profileReleases, profileTracks, rankTracks, starterTracks, trackTitleArtistKey } from "./services/catalog";
 
@@ -84,9 +84,10 @@ import AlbumCard from "./components/AlbumCard";
 import ArtistCard from "./components/ArtistCard";
 import { checkForUpdates, redirectToUpdate, startAutoUpdatePolling } from "./services/updateChecker";
 import type { UpdateInfo } from "./services/updateChecker";
-import { signUp, signIn, signOut, syncLibrary, sendPasswordReset, updatePassword, resendConfirmation } from "./services/authSync";
+import { signUp, signIn, signOut, syncLibrary, sendPasswordReset, updatePassword, resendConfirmation, verifyEmailCode, updateAccountProfile } from "./services/authSync";
 import { equalLibraryData, indexLibraryTracks, mergeLibrary, pruneListenLater, type Library, type ListenLaterEntry, type Playlist, type PlaylistCoverFit, type ThemeSettings } from "./services/librarySync";
 import { supabase } from "./services/supabaseClient";
+import { accountAuth, neonAuth } from "./services/accountAuth";
 import { StorageService } from "./services/storageService";
 
 
@@ -220,13 +221,19 @@ const MainLayout: React.FC = () => {
     retryPlayback,
     privateSession,
     listeningEntries,
+    listeningAccount,
+    listeningClearedAt,
+    setListeningAccount,
+    restoreListeningArchive,
     clearListeningHistory,
     nextTrack, prevTrack, togglePlay, toggleMute, changeVolume, volume,
     undoQueue,
+    unavailableTracks,
     playingPlaylistId,
     roomId,
     updateUserIdentity,
     joinRoom,
+    currentUser: roomUser,
     isHost,
     proposeRoomTrack,
     history,
@@ -720,7 +727,7 @@ const MainLayout: React.FC = () => {
   const [savedPlaybackQueue, setSavedPlaybackQueue] = useState(() => StorageService.getItemSync<SavedPlaybackQueue>(savedQueueKey));
   const [duplicateSelection, setDuplicateSelection] = useState<Set<number> | null>(null);
   const [cleanDestination, setCleanDestination] = useState("");
-  const [playlistUndo, setPlaylistUndo] = useState<{ before: Playlist[]; after: Playlist[] } | null>(null);
+  const [playlistUndo, setPlaylistUndo] = useState<{ before: Playlist[]; after: Playlist[]; deletedAt?: number } | null>(null);
   useEffect(() => {
     if (!playlistUndo) return;
     const timer = window.setTimeout(() => setPlaylistUndo(null), 12000);
@@ -750,48 +757,59 @@ const MainLayout: React.FC = () => {
     updateUserIdentity(username, pfp);
   }, [username, pfp, updateUserIdentity]);
 
-  // Sync profile details with Supabase user metadata
-  useEffect(() => {
-    if (user) {
-      const metaUsername = user.user_metadata?.username || user.email?.split("@")[0] || "User";
-      const metaPfp = user.user_metadata?.avatar_url || "";
-      setUsername(metaUsername);
-      setPfp(metaPfp);
-      StorageService.setItemSync("ibrastream_username", metaUsername);
-      StorageService.setItemSync("ibrastream_pfp", metaPfp);
-    } else {
-      setUsername("Guest");
-      setPfp("");
-    }
-  }, [user]);
+  const profileAccount = user?.id;
+  const savedUsername = user
+    ? (neonAuth ? user.user_metadata?.displayName : user.user_metadata?.username) || user.email?.split("@")[0] || "User"
+    : "Guest";
+  const savedPfp = (neonAuth ? user?.user_metadata?.profileImageUrl : user?.user_metadata?.avatar_url) || "";
+  const profileWrites = useRef(Promise.resolve());
+  const lastProfileName = useRef({ account: profileAccount, name: savedUsername });
 
-  const handleUpdatePfp = async (base64Data: string) => {
-    setPfp(base64Data);
-    StorageService.setItemSync("ibrastream_pfp", base64Data);
-    if (user) {
-      try {
-        await supabase.auth.updateUser({
-          data: { avatar_url: base64Data }
-        });
-        showToast("Profile picture updated", "success");
-      } catch (err: any) {
-        showToast(`Failed to save pfp: ${err.message}`, "error");
-      }
+  useEffect(() => {
+    const previous = lastProfileName.current;
+    lastProfileName.current = { account: profileAccount, name: savedUsername };
+    setUsername(current => previous.account !== profileAccount || current === previous.name || current.trim() === savedUsername
+      ? savedUsername : current);
+    if (profileAccount) StorageService.setItemSync("ibrastream_username", savedUsername);
+  }, [profileAccount, savedUsername]);
+
+  useEffect(() => {
+    setPfp(savedPfp);
+    if (profileAccount) StorageService.setItemSync("ibrastream_pfp", savedPfp);
+  }, [profileAccount, savedPfp]);
+
+  const saveProfile = (patch: { name?: string; image?: string }) => {
+    if (!profileAccount) return;
+    profileWrites.current = profileWrites.current.then(async () => {
+      const { data: { session } } = await accountAuth.getSession();
+      if (session?.user.id !== profileAccount) return;
+      const updated = await updateAccountProfile(patch);
+      setUser((current: typeof updated) => current?.id === profileAccount && updated?.id === profileAccount ? updated : current);
+      showToast(patch.image ? "Profile picture saved" : "Name saved", "success");
+    }).catch(error => showToast(error instanceof Error ? error.message : "Could not save your profile.", "error"));
+  };
+
+  const handleUpdatePfp = async (file: File) => {
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement("canvas");
+      const scale = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const drawing = canvas.getContext("2d");
+      try { drawing?.drawImage(bitmap, 0, 0, canvas.width, canvas.height); }
+      finally { bitmap.close(); }
+      if (!drawing) throw new Error("Could not resize the image.");
+      saveProfile({ image: canvas.toDataURL("image/webp", 0.85) });
+    } catch {
+      showToast("Could not read that profile picture.", "error");
     }
   };
 
-  const handleUpdateUsername = async (newVal: string) => {
-    setUsername(newVal);
-    localStorage.setItem("ibrastream_username", newVal);
-    if (user) {
-      try {
-        await supabase.auth.updateUser({
-          data: { username: newVal }
-        });
-      } catch (err: any) {
-        console.error("Failed to sync username with Supabase:", err);
-      }
-    }
+  const handleUpdateUsername = () => {
+    const name = username.trim();
+    if (!name) setUsername(savedUsername);
+    else if (name !== savedUsername) saveProfile({ name });
   };
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
 
@@ -1192,7 +1210,13 @@ const MainLayout: React.FC = () => {
   const [liquidGlassEnabled, setLiquidGlassEnabled] = useState(() => localStorage.getItem("ibrastream_desktop_hero_glass") !== "off");
   const fetchFeaturedContent = async () => {
     try {
-      const { data, error } = await supabase.from("featured_content").select("*").abortSignal(AbortSignal.timeout(10_000));
+      const signal = AbortSignal.timeout(10_000);
+      const { data, error } = neonAuth
+        ? await fetch("/api/neon-featured", { signal }).then(async response => {
+            if (!response.ok) throw new Error("Featured content is unavailable");
+            return { data: await response.json(), error: null };
+          })
+        : await supabase.from("featured_content").select("*").abortSignal(signal);
       if (error) throw error;
       if (data) {
         const songsEntry = data.find((item: any) => item.type === "songs");
@@ -1323,13 +1347,33 @@ const MainLayout: React.FC = () => {
 
   // Auth and Sync state
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
-  const [isAuthModalForced, setIsAuthModalForced] = useState<boolean>(false);
   const [authEmail, setAuthEmail] = useState<string>("");
   const [authPassword, setAuthPassword] = useState<string>("");
   const [authIsSignUp, setAuthIsSignUp] = useState<boolean>(false);
   const [authRecovery, setAuthRecovery] = useState(false);
+  const [authVerification, setAuthVerification] = useState(false);
+  const [authCode, setAuthCode] = useState("");
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const requestConfirmation = async (email: string) => {
+    setAuthError(null);
+    if (neonAuth) {
+      setAuthEmail(email);
+      setAuthPassword("");
+      setAuthCode("");
+      setAuthVerification(true);
+      setShowAuthModal(true);
+    }
+    setAuthLoading(true);
+    try {
+      await resendConfirmation(email);
+      showToast(localized(language, "Revisa tu correo.", "Check your email.", "Begiratu zure posta."), "info");
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : localized(language, "No se pudo enviar la confirmación.", "Couldn't send confirmation.", "Ezin izan da baieztapena bidali."));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
   const clearGuestData = () => {
     // Reset all local user states
     setPlaylists([]);
@@ -1351,7 +1395,6 @@ const MainLayout: React.FC = () => {
     
     // Reset theme settings to default
     setThemeSettings({ theme: "dark", corners: "rounded", bgColor: "", bgImage: "" });
-    setIsAuthModalForced(false);
     
     // Clear playback queue
     clearQueue();
@@ -1376,21 +1419,20 @@ const MainLayout: React.FC = () => {
     keysToClear.forEach(key => { void StorageService.removeItem(key); });
   };
 
-  // Listen to forced login requests
+  // Account-only actions can open the dismissible sign-in dialog.
   useEffect(() => {
-    const handleForceLogin = () => {
-      setIsAuthModalForced(true);
-      setAuthIsSignUp(true);
+    const handleLoginRequest = () => {
+      if (user) return;
+      setAuthIsSignUp(false);
       setShowAuthModal(true);
     };
-    window.addEventListener("ibrastream_force_login", handleForceLogin);
-    return () => window.removeEventListener("ibrastream_force_login", handleForceLogin);
-  }, []);
+    window.addEventListener("ibrastream_request_login", handleLoginRequest);
+    return () => window.removeEventListener("ibrastream_request_login", handleLoginRequest);
+  }, [user]);
 
   // Clear guest limits on login
   useEffect(() => {
     if (user) {
-      setIsAuthModalForced(false);
       localStorage.removeItem("ibrastream_guest_tracks_played");
     }
   }, [user]);
@@ -1571,7 +1613,7 @@ const MainLayout: React.FC = () => {
   const handleAddPlaylistToLibrary = (playlistToAdd: Playlist) => {
     if (!user) {
       showToast("Please login to add playlists to library", "error");
-      window.dispatchEvent(new Event("ibrastream_force_login"));
+      window.dispatchEvent(new Event("ibrastream_request_login"));
       return;
     }
     const newPlaylist: Playlist = {
@@ -1686,6 +1728,7 @@ const MainLayout: React.FC = () => {
     const removed = playlists.find(playlist => playlist.id === id);
     if (!removed) return;
     setTrash([removed, ...deletedPlaylists.filter(item => item.id !== id)]);
+    setPlaylistUndo({ before: [removed], after: [], deletedAt: playlists.indexOf(removed) });
     const updated = playlists.filter(p => p.id !== id);
     savePlaylists(updated);
     if (selectedPlaylist?.id === id) {
@@ -1921,6 +1964,16 @@ const MainLayout: React.FC = () => {
     if (!playlistUndo) return;
     const current = latestLibrary.current.playlists;
     setPlaylistUndo(null);
+    if (playlistUndo.deletedAt !== undefined) {
+      const removed = playlistUndo.before[0];
+      if (current.some(item => item.id === removed.id)) return;
+      const restored = [...current];
+      restored.splice(playlistUndo.deletedAt, 0, { ...removed, isPublic: false });
+      savePlaylists(restored);
+      setTrash(deletedPlaylists.filter(item => item.id !== removed.id));
+      showToast(localized(language, "Lista restaurada.", "Playlist restored.", "Zerrenda leheneratu da."), "success");
+      return;
+    }
     if (!playlistUndo.after.every(item => equalLibraryData(current.find(list => list.id === item.id)?.tracks, item.tracks))) {
       showToast("La playlist cambió después de esta acción.", "info");
       return;
@@ -2061,15 +2114,21 @@ const MainLayout: React.FC = () => {
       setShowAuthModal(true);
       return;
     }
+    if (roomUser?.id !== user.id) return;
     joinRoom(code);
     url.searchParams.delete("room");
     url.searchParams.delete("exp");
     window.history.replaceState(null, "", url);
-  }, [user?.id]);
+  }, [user?.id, roomUser?.id]);
 
   // INITIAL_SESSION may contain no account. Preserve the guest library in that case.
   useEffect(() => {
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+    const query = new URLSearchParams(window.location.search);
+    if (neonAuth && query.has("neonRecovery") && query.has("token")) {
+      setAuthRecovery(true);
+      setShowAuthModal(true);
+    }
+    const { data: { subscription } } = accountAuth.onAuthStateChange((event, session) => {
       setUser(session?.user ?? null);
       if (event === "PASSWORD_RECOVERY") {
         setAuthRecovery(true);
@@ -2077,7 +2136,20 @@ const MainLayout: React.FC = () => {
       }
       if (event === "SIGNED_OUT") clearGuestData();
     });
-    return () => subscription.unsubscribe();
+    const refreshVerification = () => {
+      if (!neonAuth) return;
+      void neonAuth.getSession({ forceFetch: true }).then(({ data }) => {
+        const updated = data.session?.user;
+        if (!updated?.email_confirmed_at) return;
+        setUser((current: typeof updated | null) =>
+          current?.id === updated.id && !current.email_confirmed_at ? updated : current);
+      }).catch(() => {});
+    };
+    if (neonAuth) window.addEventListener("focus", refreshVerification);
+    return () => {
+      subscription.unsubscribe();
+      window.removeEventListener("focus", refreshVerification);
+    };
   }, []);
 
   // Close account dropdown when user logs out
@@ -2087,12 +2159,14 @@ const MainLayout: React.FC = () => {
     }
   }, [user]);
 
-  const latestLibrary = useRef<Library>({ favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater });
+  const listeningArchive = React.useMemo(() => packListeningArchive(listeningEntries, listeningClearedAt), [listeningEntries, listeningClearedAt]);
+  const latestLibrary = useRef<Library>({ favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater, listeningArchive });
   const cloudInFlight = useRef<Promise<unknown> | null>(null);
   const userId = user?.id as string | undefined;
+  useEffect(() => setListeningAccount(userId ?? null), [userId, setListeningAccount]);
   useEffect(() => {
-    latestLibrary.current = { favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater };
-  }, [favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater]);
+    latestLibrary.current = { favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater, listeningArchive };
+  }, [favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater, listeningArchive]);
 
   useEffect(() => {
     const retry = () => setSyncAttempt(attempt => attempt + 1);
@@ -2108,7 +2182,12 @@ const MainLayout: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!userId) return;
+    if (!userId || listeningAccount !== userId) return;
+    if (neonAuth && !user?.email_confirmed_at) {
+      setSyncState("error");
+      setSyncError(localized(language, "Confirma tu correo para recuperar tu biblioteca.", "Verify your email to restore your library.", "Egiaztatu zure posta liburutegia berreskuratzeko."));
+      return;
+    }
     if (!navigator.onLine) { setSyncState("offline"); return; }
     let cancelled = false;
     const key = "ibrastream_cloud_base_" + userId;
@@ -2120,15 +2199,15 @@ const MainLayout: React.FC = () => {
         if (cancelled) return;
         try {
           const observed = structuredClone(latestLibrary.current);
-          const mirror = await StorageService.getItem<Library>(key) ?? {};
+          const mirror = await StorageService.getItem<Library>(key);
           const pending = await StorageService.getItem<Library>("ibrastream_cloud_pending_" + userId);
           const captured = pending ? mergeLibrary({}, observed, pending) : observed;
           if (cancelled) return;
           if (!navigator.onLine) { setSyncState("offline"); return; }
           setSyncState("syncing");
-          const synced = await syncLibrary(userId, captured, mirror);
-          if (cancelled && userId !== (await supabase.auth.getSession()).data.session?.user.id) return;
-          if (!equalLibraryData(mirror, synced)) await StorageService.setItem(key, synced);
+          const { library: synced, remoteBase } = await syncLibrary(userId, captured, mirror);
+          if (cancelled && userId !== (await accountAuth.getSession()).data.session?.user.id) return;
+          if (!equalLibraryData(mirror, remoteBase)) await StorageService.setItem(key, remoteBase);
           if (pending) await StorageService.removeItem("ibrastream_cloud_pending_" + userId);
           const current = latestLibrary.current;
           const next = mergeLibrary(observed, current, synced);
@@ -2149,10 +2228,16 @@ const MainLayout: React.FC = () => {
           if (next.deletedPlaylists && !equalLibraryData(next.deletedPlaylists, current.deletedPlaylists)) setTrash(next.deletedPlaylists);
           if (!equalLibraryData(next.followedArtists, current.followedArtists)) saveFollowedArtists(next.followedArtists);
           if (!equalLibraryData(next.themeSettings, current.themeSettings)) setThemeSettings(next.themeSettings);
-          if (!equalLibraryData(next.accumulatedStats, current.accumulatedStats)) setAccumulatedStats(next.accumulatedStats);
+          const historyReset = (next.listeningArchive?.clearedAt ?? 0) > (current.listeningArchive?.clearedAt ?? 0);
+          if (!historyReset && !equalLibraryData(next.accumulatedStats, current.accumulatedStats)) setAccumulatedStats(next.accumulatedStats);
+          if (next.listeningArchive && !equalLibraryData(next.listeningArchive, current.listeningArchive)) {
+            restoreListeningArchive(userId, next.listeningArchive, next.accumulatedStats);
+          }
           if (!cancelled) {
             setSyncError("");
-            setSyncState(equalLibraryData(next, synced) ? "saved" : "pending");
+            const saved = equalLibraryData(next, remoteBase);
+            setSyncState(saved ? "saved" : "pending");
+            if (!mirror && !saved) setSyncAttempt(attempt => attempt + 1);
           }
         } catch (error) {
           if (cancelled) return;
@@ -2161,6 +2246,7 @@ const MainLayout: React.FC = () => {
             : code === "42501" ? localized(language, "Supabase denegó el acceso a tu biblioteca.", "Supabase denied access to your library.", "Supabasek liburutegirako sarbidea ukatu du.")
             : code === "PGRST301" || code === "PGRST303" ? localized(language, "La sesión ha caducado. Vuelve a iniciar sesión.", "Your session expired. Sign in again.", "Saioa iraungi da. Hasi saioa berriro.")
             : error instanceof Error && error.message.startsWith("La biblioteca") ? error.message
+            : neonAuth && error instanceof Error ? error.message
             : localized(language, "No se pudo completar la sincronización con Supabase.", "Couldn't finish syncing with Supabase.", "Ezin izan da Supabaseko sinkronizazioa osatu."));
           if (code) console.warn("Cloud sync failed:", code);
           setSyncState(navigator.onLine ? "error" : "offline");
@@ -2172,7 +2258,7 @@ const MainLayout: React.FC = () => {
       });
     }, 900);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [userId, favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater, syncAttempt]);
+  }, [userId, user?.email_confirmed_at, favorites, playlists, followedArtists, themeSettings, accumulatedStats, savedAlbums, deletedPlaylists, listenLater, listeningArchive, listeningAccount, restoreListeningArchive, syncAttempt]);
 
   const rankingPreference = (user?.user_metadata?.ranking as "public" | "anonymous" | undefined) ?? "off";
   const [rankingBusy, setRankingBusy] = useState(false);
@@ -2181,7 +2267,7 @@ const MainLayout: React.FC = () => {
     if (!userId || rankingBusy) return;
     setRankingBusy(true);
     try {
-      const update = await supabase.auth.updateUser({ data: { ranking: preference } });
+      const update = await accountAuth.updateUser({ data: { ranking: preference } });
       if (update.error) throw update.error;
       if (preference === "off") {
         const result = await supabase.from("user_monthly_stats").delete().eq("user_id", userId);
@@ -2196,9 +2282,10 @@ const MainLayout: React.FC = () => {
   }
 
   useEffect(() => {
-    if (!userId || rankingPreference === "off" || privateSession || !listeningEntries.length) return;
+    if (!userId || listeningAccount !== userId || rankingPreference === "off" || privateSession || !listeningEntries.length) return;
     const month = localDate(new Date()).slice(0, 7);
     const stats = statsFor(listeningEntries.filter(entry => localDate(new Date(entry.at)).startsWith(month)));
+    if (stats.totalSeconds <= 0) return;
     const timer = window.setTimeout(() => {
       void supabase.from("user_monthly_stats").upsert({
         user_id: userId,
@@ -2212,7 +2299,7 @@ const MainLayout: React.FC = () => {
       }).then(({ error }) => { if (error) console.warn("No se pudo sincronizar la clasificación."); });
     }, 1500);
     return () => clearTimeout(timer);
-  }, [userId, rankingPreference, privateSession, listeningEntries, username, pfp]);
+  }, [userId, listeningAccount, rankingPreference, privateSession, listeningEntries, username, pfp]);
 
   // Synchronize public_playlists to Supabase when playlists change
   useEffect(() => {
@@ -2244,7 +2331,7 @@ const MainLayout: React.FC = () => {
             .in("playlist_id", toDeleteIds);
         }
 
-        const usernameVal = user.user_metadata?.username || user.email?.split("@")[0] || "User";
+        const usernameVal = savedUsername;
         for (const lp of localPublicPlaylists) {
           await supabase
             .from("public_playlists")
@@ -2326,8 +2413,14 @@ const MainLayout: React.FC = () => {
 
   const handleSignOut = async () => {
     try {
-      if (cloudInFlight.current) await cloudInFlight.current.catch(() => {});
-      if (userId) {
+      if (neonAuth && userId && listeningAccount === userId) {
+        const base = StorageService.getItemSync<Library>("ibrastream_cloud_base_" + userId);
+        const captured = structuredClone(latestLibrary.current);
+        if (!equalLibraryData(base, captured)) {
+          StorageService.setItemSync("ibrastream_cloud_pending_" + userId, captured);
+        }
+      } else if (userId && listeningAccount === userId) {
+        if (cloudInFlight.current) await cloudInFlight.current.catch(() => {});
         const key = "ibrastream_cloud_base_" + userId;
         const base = await StorageService.getItem<Library>(key) ?? {};
         const captured = structuredClone(latestLibrary.current);
@@ -2336,6 +2429,7 @@ const MainLayout: React.FC = () => {
         }
       }
       await signOut();
+      setUser(null);
       showToast(localized(language, "Sesión cerrada", "Signed out successfully!", "Saioa itxi da"), "info");
     } catch (err: any) {
       showToast(`Sign out failed: ${err.message}`, "error");
@@ -2450,9 +2544,11 @@ const MainLayout: React.FC = () => {
         if (isCurrent()) setArtistResults(results);
       } else {
         const [publicLists, youtubeLists, collaboration] = await Promise.allSettled([
-          supabase.from("public_playlists").select("*").ilike("name", "%" + value + "%").limit(30),
+          neonAuth ? neonShare<Playlist[]>("legacy-search", { q: value }).then(data => ({ data, error: null }))
+            : supabase.from("public_playlists").select("*").ilike("name", "%" + value + "%").limit(30),
           searchPublicPlaylists(value),
-          supabase.rpc("ibramusic_search_shares", { query_text: value }),
+          neonAuth ? neonShare<SharedPlaylist[]>("search", { q: value }).then(data => ({ data, error: null }))
+            : supabase.rpc("ibramusic_search_shares", { query_text: value }),
         ]);
         if (!isCurrent()) return;
         const lists = publicLists.status === "fulfilled" && !publicLists.value.error ? publicLists.value.data ?? [] : [];
@@ -2868,11 +2964,23 @@ const MainLayout: React.FC = () => {
       return item.at > discoveryCutoff;
     }).reverse().map(item => item.track);
     const distant = [...last.values()].filter(item => item.at <= discoveryCutoff).sort((a, b) => a.at - b.at).map(item => item.track);
+    const rediscovery = [...new Map(favorites.map(track => [trackTitleArtistKey(track), track])).values()]
+      .map(track => ({ track, playedAt: last.get(trackTitleArtistKey(track))?.at }))
+      .filter(({ playedAt }) => playedAt === undefined || playedAt <= discoveryCutoff)
+      .sort((a, b) => (a.playedAt ?? Infinity) - (b.playedAt ?? Infinity))
+      .slice(0, 30)
+      .map(({ track, playedAt }) => ({
+        ...track,
+        recommendationReason: playedAt === undefined
+          ? localized(language, "Favorita sin reproducciones en tu historial.", "A favorite with no plays in your history.", "Gogoko abestia, entzunaldirik gabe historian.")
+          : localized(language, "Hace más de un mes que no la escuchas.", "You last played this over a month ago.", "Duela hilabete baino gehiago entzun zenuen."),
+      }));
     return [
       { id: "smart-top", name: localized(language, "Más escuchadas", "Most played", "Gehien entzunak"), tracks: top },
       { id: "smart-favorites", name: localized(language, "Favoritos recientes", "Recent favorites", "Azken gogokoak"), tracks: favorites.slice(-30).reverse() },
       { id: "smart-artists", name: localized(language, "Artistas habituales", "Frequent artists", "Ohiko artistak"), tracks: top.filter(track => regular.includes(track.artist)) },
       { id: "smart-revisit", name: localized(language, "Hace tiempo que no escuchas", "Listen again", "Entzun berriro"), tracks: distant },
+      { id: "smart-rediscover", name: localized(language, "Redescubre tus favoritos", "Rediscover favorites", "Berraurkitu gogokoak"), tracks: rediscovery },
       { id: "smart-discovered", name: localized(language, "Descubrimientos recientes", "Recent discoveries", "Azken aurkikuntzak"), tracks: discoveries },
     ].filter(list => list.tracks.length).map(list => ({ ...list, tracks: list.tracks.slice(0, 30) }));
   }, [listeningEntries, favorites, language, privateSession, discoveryCutoff]);
@@ -3227,14 +3335,8 @@ const MainLayout: React.FC = () => {
                         className="hidden"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
-                          if (file) {
-                            const reader = new FileReader();
-                            reader.onload = (event) => {
-                              const base64 = event.target?.result as string;
-                              handleUpdatePfp(base64);
-                            };
-                            reader.readAsDataURL(file);
-                          }
+                          e.target.value = "";
+                          if (file) void handleUpdatePfp(file);
                         }}
                       />
                       
@@ -3242,7 +3344,10 @@ const MainLayout: React.FC = () => {
                         <input
                           type="text"
                           value={username}
-                          onChange={(e) => handleUpdateUsername(e.target.value)}
+                          onChange={(e) => setUsername(e.target.value)}
+                          onBlur={handleUpdateUsername}
+                          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                          maxLength={80}
                           placeholder="Username"
                           disabled={!user}
                           className={`w-full bg-white/5 border border-white/5 focus:border-brand-accent/50 focus:bg-white/10 rounded-xl px-3 py-1.5 text-center text-xs font-semibold text-white focus:outline-none transition-all ${
@@ -3915,7 +4020,7 @@ const MainLayout: React.FC = () => {
                   </div>
                   {userId && (syncState === "error" || syncState === "offline") && <div role="status" className="flex items-center gap-2 text-xs text-gray-400">
                     <span>{syncError || localized(language, "Guardado en este dispositivo", "Saved on this device", "Gailu honetan gordeta")}</span>
-                    {syncState === "error" && <button className={playlistHeaderButton} onClick={() => setSyncAttempt(attempt => attempt + 1)}>
+                    {neonAuth && user?.email && !user.email_confirmed_at ? <button className={playlistHeaderButton} disabled={authLoading} onClick={() => void requestConfirmation(user.email)}>{localized(language, "Enviar código", "Send code", "Bidali kodea")}</button> : syncState === "error" && <button className={playlistHeaderButton} onClick={() => setSyncAttempt(attempt => attempt + 1)}>
                       {localized(language, "Reintentar", "Retry", "Saiatu berriro")}
                     </button>}
                   </div>}
@@ -4055,7 +4160,7 @@ const MainLayout: React.FC = () => {
                                     : <><Pin aria-hidden="true" className="size-4 shrink-0" />{localized(language, "Fijar playlist", "Pin playlist", "Finkatu zerrenda")}</>}
                                 </button>
                                 <button className={menuAction} onClick={() => { close(); setPlaylistFolderDraft(selectedPlaylist.folder ?? ""); }}><Folder aria-hidden="true" className="size-4 shrink-0" /> {selectedPlaylist.folder || localized(language, "Asignar a carpeta", "Assign to folder", "Esleitu karpetara")}</button>
-                                <button className={menuAction} onClick={() => { close(); setCleanDestination(""); setDuplicateSelection(new Set(duplicateIndices(selectedPlaylist.tracks))); }}><CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />{localized(language, "Revisar duplicados", "Review duplicates", "Berrikusi bikoiztuak")}</button>
+                                <button className={menuAction} onClick={() => { close(); setCleanDestination(""); setDuplicateSelection(new Set(duplicateIndices(selectedPlaylist.tracks))); }}><CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />{localized(language, "Limpiar playlist", "Clean up playlist", "Garbitu zerrenda")}</button>
                               </section>
                               <section className="playlist-options-group">
                                 <h3>{localized(language, "Gestión", "Management", "Kudeaketa")}</h3>
@@ -4064,7 +4169,16 @@ const MainLayout: React.FC = () => {
                               </section>
                             </>}
                           </ActionMenu>
-                          {duplicateSelection !== null && <Modal title="Duplicados de la playlist" onClose={() => setDuplicateSelection(null)}>
+                          {duplicateSelection !== null && !sourceMenuTrack && <Modal title={localized(language, "Limpiar playlist", "Clean up playlist", "Garbitu zerrenda")} onClose={() => setDuplicateSelection(null)}>
+                            {selectedPlaylist.tracks.some(track => unavailableTracks.has(track.id)) && <section className="mb-4">
+                              <h3 className="mb-2 text-sm font-semibold">{localized(language, "Fuentes que fallaron", "Sources that failed", "Huts egindako iturriak")}</h3>
+                              <ul className="max-h-[30dvh] overflow-auto">
+                                {selectedPlaylist.tracks.map((track, index) => unavailableTracks.has(track.id) && <li key={index} className="flex items-center justify-between gap-2 py-1 text-sm">
+                                  <span className="min-w-0 truncate">{track.title} · {track.artist}</span>
+                                  <button type="button" className={playlistHeaderButton} disabled={Boolean(roomId)} onClick={() => setSourceMenuTrack(track)}>{localized(language, "Cambiar fuente", "Replace source", "Aldatu iturria")}</button>
+                                </li>)}
+                              </ul>
+                            </section>}
                             {duplicateIndices(selectedPlaylist.tracks).length === 0 ? <p className="text-sm text-gray-400">Esta playlist no tiene duplicados por título y artista.</p> : <div className="grid gap-3">
                               <p className="text-xs text-gray-400">Se conserva la primera copia de cada canción.</p>
                               <div className="grid max-h-[40dvh] overflow-auto">
@@ -4529,6 +4643,10 @@ const MainLayout: React.FC = () => {
                                       onContextMenu={(e) => handleTrackContextMenu(e, track, selectedPlaylist?.id)}
                                       playlistId={selectedPlaylist?.id}
                                     />
+                                    {selectedPlaylist.id === "smart-rediscover" && track.recommendationReason && <details className="ml-3 text-xs text-gray-400">
+                                      <summary className="cursor-pointer">{localized(language, "¿Por qué esta canción?", "Why this song?", "Zergatik abesti hau?")}</summary>
+                                      <p>{track.recommendationReason}</p>
+                                    </details>}
                                   </div>
                                 </div>
                               );
@@ -4571,7 +4689,7 @@ const MainLayout: React.FC = () => {
                       </select>
                     </label>
                   )}
-                  {smartPlaylists.length > 0 && <section className="hidden gap-2 rounded-2xl border border-white/10 p-3 lg:grid">
+                  {smartPlaylists.length > 0 && <section className="grid gap-2 rounded-2xl border border-white/10 p-3">
                     <h3 className="text-sm font-semibold text-white">{localized(language, "Playlists inteligentes", "Smart playlists", "Zerrenda adimendunak")}</h3>
                     <div className="flex flex-wrap gap-2">{smartPlaylists.map(list => <button key={list.id} className={playlistHeaderButton} onClick={() => setSelectedPlaylist(list)}><Sparkles className="size-3.5" />{list.name}</button>)}</div>
                   </section>}
@@ -6098,7 +6216,7 @@ const MainLayout: React.FC = () => {
                   setSubSearchQuery("");
                   setSelectedPlaylist(playlist);
                 }}
-                onExportLibrary={() => downloadFile("ibramusic-biblioteca.json", JSON.stringify({ playlists, favorites, followedArtists, savedAlbums, listeningEntries }, null, 2))}
+                onExportLibrary={() => downloadFile("ibramusic-biblioteca.json", JSON.stringify({ playlists, favorites, followedArtists, savedAlbums, listeningEntries, accumulatedStats }, null, 2))}
                 onClearHistory={() => {
                   if (window.confirm("¿Borrar el historial de escucha y búsqueda?")) {
                     clearListeningHistory();
@@ -6953,14 +7071,8 @@ const MainLayout: React.FC = () => {
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (file) {
-                      const reader = new FileReader();
-                      reader.onload = (event) => {
-                        const base64 = event.target?.result as string;
-                        handleUpdatePfp(base64);
-                      };
-                      reader.readAsDataURL(file);
-                    }
+                    e.target.value = "";
+                    if (file) void handleUpdatePfp(file);
                   }}
                 />
                 
@@ -6968,7 +7080,10 @@ const MainLayout: React.FC = () => {
                   <input
                     type="text"
                     value={username}
-                    onChange={(e) => handleUpdateUsername(e.target.value)}
+                    onChange={(e) => setUsername(e.target.value)}
+                    onBlur={handleUpdateUsername}
+                    onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                    maxLength={80}
                     placeholder="Username"
                     disabled={!user}
                     className="w-full bg-white/5 border border-white/5 focus:border-brand-accent/50 focus:bg-white/10 rounded-xl px-3 py-1.5 text-center text-xs font-semibold text-white focus:outline-none transition-all"
@@ -7689,7 +7804,7 @@ const MainLayout: React.FC = () => {
           </div>
         )}
 
-        {/* Supabase Authentication Modal */}
+        {/* Authentication modal */}
         {showAuthModal && (
           <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4 select-none backdrop-blur-xl animate-[fadeIn_0.2s_ease]">
             <div className="relative w-full max-w-sm overflow-hidden rounded-[var(--app-radius-xl)] shadow-2xl shadow-black/80">
@@ -7705,24 +7820,28 @@ const MainLayout: React.FC = () => {
                 </div>
 
                 <h3 className="text-2xl font-black text-white tracking-tight">
-                  {authRecovery ? "Cambiar contraseña" : authIsSignUp ? "Crear cuenta de IbraMusic" : "Iniciar sesión"}
+                  {authVerification ? localized(language, "Confirma tu correo", "Verify your email", "Egiaztatu zure posta") : authRecovery ? "Cambiar contraseña" : authIsSignUp ? "Crear cuenta de IbraMusic" : "Iniciar sesión"}
                 </h3>
                 <p className="text-xs text-gray-400 mt-1.5 leading-relaxed max-w-[220px]">
-                  {authIsSignUp
+                  {authVerification
+                    ? localized(language, "Introduce el código que te envió Neon.", "Enter the code sent by Neon.", "Sartu Neonek bidalitako kodea.")
+                    : neonAuth && !authRecovery
+                    ? localized(language, "Crea tu cuenta con el correo anterior para recuperar tu biblioteca.", "Create your account with the same email to restore your library.", "Sortu kontua aurreko helbidearekin liburutegia berreskuratzeko.")
+                    : authIsSignUp
                     ? "Sync your library & playlists across all devices."
                     : "Sign in to access your cloud library."
                   }
                 </p>
 
                 {/* Close button */}
-                {!isAuthModalForced && (
-                  <button
-                    onClick={() => { setShowAuthModal(false); setAuthError(null); setAuthEmail(""); setAuthPassword(""); }}
-                    className="absolute top-4 right-4 text-gray-500 hover:text-white p-1.5 hover:bg-white/10 rounded-full transition-all"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  aria-label={localized(language, "Cerrar", "Close", "Itxi")}
+                  onClick={() => { setShowAuthModal(false); setAuthVerification(false); setAuthCode(""); setAuthError(null); setAuthEmail(""); setAuthPassword(""); }}
+                  className="absolute top-4 right-4 text-gray-500 hover:text-white p-1.5 hover:bg-white/10 rounded-full transition-all"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
               {/* Form body */}
@@ -7730,8 +7849,8 @@ const MainLayout: React.FC = () => {
 
                 {!authRecovery && authEmail.includes("@") && (
                   <div className="flex flex-wrap gap-3 text-xs">
-                    <button onClick={() => sendPasswordReset(authEmail).then(() => showToast("Si la cuenta existe, recibirás un enlace.", "info")).catch(() => setAuthError("No se pudo enviar el correo. Reintenta en unos minutos."))}>{localized(language, "Recuperar contraseña", "Reset password", "Berreskuratu pasahitza")}</button>
-                    <button onClick={() => resendConfirmation(authEmail).then(() => showToast("Solicitud de confirmación enviada.", "info")).catch(() => setAuthError("No se pudo reenviar la confirmación."))}>{localized(language, "Reenviar confirmación", "Resend confirmation", "Bidali berriro baieztapena")}</button>
+                    {!authVerification && <button onClick={() => sendPasswordReset(authEmail).then(() => showToast("Si la cuenta existe, recibirás un enlace.", "info")).catch(() => setAuthError("No se pudo enviar el correo. Reintenta en unos minutos."))}>{localized(language, "Recuperar contraseña", "Reset password", "Berreskuratu pasahitza")}</button>}
+                    <button disabled={authLoading} onClick={() => void requestConfirmation(authEmail)}>{neonAuth ? localized(language, "Enviar código", "Send code", "Bidali kodea") : localized(language, "Reenviar confirmación", "Resend confirmation", "Bidali berriro baieztapena")}</button>
                   </div>
                 )}
                 {authError && (
@@ -7746,7 +7865,16 @@ const MainLayout: React.FC = () => {
                   setAuthLoading(true);
                   setAuthError(null);
                   try {
-                    if (authRecovery) {
+                    if (authVerification) {
+                      const verified = await verifyEmailCode(authEmail, authCode.trim());
+                      if (verified) setUser(verified);
+                      setAuthVerification(false);
+                      setAuthCode("");
+                      setAuthIsSignUp(false);
+                      setSyncAttempt(attempt => attempt + 1);
+                      showToast(localized(language, "Correo confirmado.", "Email verified.", "Posta egiaztatuta."), "success");
+                      if (!verified) return;
+                    } else if (authRecovery) {
                       await updatePassword(authPassword);
                       setAuthRecovery(false);
                       showToast("Contraseña actualizada.", "success");
@@ -7761,7 +7889,13 @@ const MainLayout: React.FC = () => {
                     setAuthEmail("");
                     setAuthPassword("");
                   } catch (err: any) {
-                    setAuthError(err.message || "An authentication error occurred.");
+                    if (neonAuth && err.code === "email_not_confirmed") {
+                      setAuthError(localized(language, "Pulsa Enviar código para confirmar tu correo.", "Select Send code to verify your email.", "Erabili Bidali kodea posta egiaztatzeko."));
+                    } else if (neonAuth && err.code === "invalid_credentials") {
+                      setAuthError(localized(language, "Usa tu contraseña de Neon. Si ya creaste la cuenta, puedes recuperar la contraseña.", "Use the password you chose when creating your Neon account. You can reset it here.", "Erabili Neon kontua sortzean aukeratutako pasahitza. Hemen berrezar dezakezu."));
+                    } else {
+                      setAuthError(err.message || "An authentication error occurred.");
+                    }
                   } finally {
                     setAuthLoading(false);
                   }
@@ -7785,15 +7919,16 @@ const MainLayout: React.FC = () => {
 
                   {/* Password */}
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-[10px] font-bold text-gray-500 uppercase tracking-widest pl-1">{localized(language, "Contraseña", "Password", "Pasahitza")}</label>
+                    <label htmlFor="auth-secret" className="text-[10px] font-bold text-gray-500 uppercase tracking-widest pl-1">{authVerification ? localized(language, "Código", "Code", "Kodea") : localized(language, "Contraseña", "Password", "Pasahitza")}</label>
                     <input
-                      type="password"
-                      aria-label="Contraseña"
-                      autoComplete={authRecovery || authIsSignUp ? "new-password" : "current-password"}
+                      id="auth-secret"
+                      type={authVerification ? "text" : "password"}
+                      inputMode={authVerification ? "numeric" : undefined}
+                      autoComplete={authVerification ? "one-time-code" : authRecovery || authIsSignUp ? "new-password" : "current-password"}
                       required
-                      placeholder="••••••••"
-                      value={authPassword}
-                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder={authVerification ? "000000" : "••••••••"}
+                      value={authVerification ? authCode : authPassword}
+                      onChange={(e) => authVerification ? setAuthCode(e.target.value) : setAuthPassword(e.target.value)}
                       className="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/8 text-white text-sm placeholder:text-gray-600 focus:outline-none focus:border-brand-accent focus:bg-white/8 focus:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-brand-accent),transparent_85%)] transition-all"
                     />
                   </div>
@@ -7807,13 +7942,13 @@ const MainLayout: React.FC = () => {
                     {authLoading ? (
                       <span className="w-4 h-4 border-2 border-black border-t-transparent rounded-full animate-spin" />
                     ) : (
-                      authIsSignUp ? "Create Account" : "Sign In"
+                      authVerification ? localized(language, "Verificar", "Verify", "Egiaztatu") : authRecovery ? localized(language, "Cambiar contraseña", "Change password", "Aldatu pasahitza") : authIsSignUp ? "Create Account" : "Sign In"
                     )}
                   </button>
                 </form>
 
                 {/* Toggle sign in / register */}
-                <p className="text-center text-xs text-gray-500">
+                {!authVerification && !authRecovery && <p className="text-center text-xs text-gray-500">
                   {authIsSignUp ? "Already have an account? " : "Don't have an account? "}
                   <button
                     onClick={() => { setAuthIsSignUp(!authIsSignUp); setAuthError(null); }}
@@ -7821,7 +7956,7 @@ const MainLayout: React.FC = () => {
                   >
                     {authIsSignUp ? "Sign In" : "Register"}
                   </button>
-                </p>
+                </p>}
               </div>
             </div>
           </div>
@@ -7910,7 +8045,9 @@ const MainLayout: React.FC = () => {
           onAddToQueue={() => { if (roomId && !isHost) proposeRoomTrack(contextMenu.track); else addToQueue(contextMenu.track); }}
           queueActionLabel={roomId && !isHost ? "Proponer a la sala" : undefined}
           onPlayNext={!roomId || isHost ? () => playNext(contextMenu.track) : undefined}
-          onWrongSong={!roomId && !contextMenu.track.id.startsWith("local-") ? () => {
+          wrongSongInRoom={Boolean(roomId)}
+          onWrongSong={!contextMenu.track.id.startsWith("local-") ? () => {
+            if (roomId) return;
             const track = contextMenu.track;
             setSourceMenuTrack(currentTrack?.id === track.id ? currentTrack : {
               ...track,
@@ -7975,14 +8112,14 @@ const MainLayout: React.FC = () => {
         />
       )}
       {sourceMenuTrack && !roomId && <WrongSongMenu track={sourceMenuTrack} onClose={() => setSourceMenuTrack(null)} />}
-      {deleteAccount && userId && <Modal title="Eliminar mi cuenta" onClose={() => setDeleteAccount(false)}>
+      {deleteAccount && userId && !neonAuth && <Modal title="Eliminar mi cuenta" onClose={() => setDeleteAccount(false)}>
         <p className="mb-3 text-sm text-gray-300">Se borrarán la cuenta, la biblioteca sincronizada, tus copias compartidas y la clasificación. Escribe ELIMINAR para confirmarlo.</p>
         <input aria-label="Escribe ELIMINAR" value={deleteWord} onChange={event => setDeleteWord(event.target.value)} className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm" />
         <button className="ml-2 rounded-lg bg-red-700 px-3 py-2 text-sm text-white disabled:opacity-50" disabled={deleteWord !== "ELIMINAR"} onClick={async () => {
           setDeleteWord("");
           const result = await supabase.rpc("ibramusic_delete_account");
           if (result.error) { showToast("No se pudo eliminar la cuenta.", "error"); return; }
-          await supabase.auth.signOut({ scope: "local" });
+          await accountAuth.signOut({ scope: "local" });
           clearGuestData();
           clearListeningHistory();
           setDeleteAccount(false);
@@ -7994,6 +8131,7 @@ const MainLayout: React.FC = () => {
         isOpen={isWrappedModalOpen}
         onClose={() => setIsWrappedModalOpen(false)}
         entries={listeningEntries}
+        accumulatedStats={accumulatedStats}
         onTrackContextMenu={handleTrackContextMenu}
         onSavePlaylist={(name, tracks) => {
           savePlaylists([...playlists, { id: crypto.randomUUID(), name, tracks }]);
@@ -8022,14 +8160,6 @@ function DesktopListeningHome({ entries, recent, resume, onTrack, onResume, onLi
   </div>;
 }
 
-interface SavedPlaybackQueue {
-  track: Track;
-  seconds: number;
-  upcoming: Track[];
-  manual: Track[];
-  playlistId: string | null;
-}
-
 const savedQueueKey = "ibrastream_saved_playback_queue";
 
 function QueueSessionActions({ notify, saved, onSave }: {
@@ -8037,9 +8167,10 @@ function QueueSessionActions({ notify, saved, onSave }: {
   saved: SavedPlaybackQueue | null;
   onSave: (snapshot: SavedPlaybackQueue) => void;
 }) {
-  const { currentTrack, queue, currentIndex, playingPlaylistId, restoreQueue, roomId } = useAudio();
+  const { currentTrack, queue, currentIndex, playingPlaylistId, restoreQueue, roomId, queueHistory } = useAudio();
+  const { language } = useLanguage();
   const { currentTime } = useAudioProgress();
-  if (roomId || (!currentTrack && !saved)) return null;
+  if (roomId || (!currentTrack && !saved && !queueHistory.length)) return null;
   return <ActionMenu label="Guardar o retomar cola" className={playlistHeaderButton} button={<><Clock className="size-3.5" /> Sesión</>}>
     {close => <>
       {currentTrack && <button className={menuAction} onClick={() => {
@@ -8055,6 +8186,10 @@ function QueueSessionActions({ notify, saved, onSave }: {
         close();
         restoreQueue(saved.track, saved.upcoming, saved.manual, saved.playlistId, saved.seconds);
       }}><Play className="size-4 shrink-0" /><span className="min-w-0">Retomar cola<span className="block truncate text-gray-400">{saved.track.title} · {formatQueueTime(saved.seconds)}</span></span></button>}
+      {queueHistory.map((snapshot, index) => <button key={index} className={menuAction} onClick={() => {
+        close();
+        restoreQueue(snapshot.track, snapshot.upcoming, snapshot.manual, snapshot.playlistId, snapshot.seconds);
+      }}><Clock className="size-4 shrink-0" /><span className="min-w-0">{localized(language, "Cola anterior", "Previous queue", "Aurreko ilara")}<span className="block truncate text-gray-400">{snapshot.track.title} · {formatQueueTime(snapshot.seconds)}</span></span></button>)}
     </>}
   </ActionMenu>;
 }

@@ -3,7 +3,7 @@ import { User } from "lucide-react";
 import { localized, useLanguage } from "../context/LanguageContext";
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../services/supabaseClient";
-import { localDate, statsFor, type ListeningEntry } from "../services/listeningHistory";
+import { localDate, statsFor, withRecordedStats, type ListeningEntry } from "../services/listeningHistory";
 import { normalizeSearch } from "../services/catalog";
 import type { ListeningStats } from "../services/librarySync";
 import { getArtistsFromTrack, resolveArtistIdentity, type Track } from "../services/musicApi";
@@ -91,7 +91,8 @@ export default function StatsPanel({ accumulatedStats, entries, playTrack, showT
     return { items, previous: statsFor(previous).totalSeconds };
   }, [period, from, to, entries, today]);
 
-  const stats = useMemo(() => period === "all" ? accumulatedStats : statsFor(selected.items), [period, accumulatedStats, selected.items]);
+  const stats = useMemo(() => period === "all" ? withRecordedStats(accumulatedStats, statsFor(selected.items)) : statsFor(selected.items), [period, accumulatedStats, selected.items]);
+  const datedSeconds = selected.items.reduce((seconds, item) => seconds + item.seconds, 0);
   const topTracks = Object.values(stats.tracks).sort((a, b) => b.seconds - a.seconds).slice(0, 7);
   const topArtists = Object.values(stats.artists).sort((a, b) => b.seconds - a.seconds).slice(0, 7);
   const artistSeeds = useMemo(() => {
@@ -148,7 +149,12 @@ export default function StatsPanel({ accumulatedStats, entries, playTrack, showT
       {period !== "all" && selected.previous > 0 && <p className="text-sm text-gray-300">{Math.floor(selected.previous / 60)} min en el periodo anterior equivalente.</p>}
       <div className={card}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-semibold">{l("Tiempo de escucha", "Listening time", "Entzunaldi-denbora")}</h2>
+          <div>
+            <h2 className="font-semibold">{l("Tiempo de escucha", "Listening time", "Entzunaldi-denbora")}</h2>
+            {period === "all" && stats.totalSeconds - datedSeconds >= 1 && <p className="text-xs text-gray-400">
+              {l("El gráfico y el historial solo incluyen escuchas con fecha.", "The chart and history only include dated listens.", "Grafikoak eta historiak datadun entzunaldiak bakarrik erakusten dituzte.")}
+            </p>}
+          </div>
           <select aria-label={l("Agrupar escucha", "Group listening time", "Taldekatu entzunaldiak")} value={chart} onChange={event => setChart(event.target.value as typeof chart)} className={field}>
             <option value="day">{l("Por día", "By day", "Egunaren arabera")}</option><option value="hour">{l("Por hora", "By hour", "Orduaren arabera")}</option><option value="week">{l("Por semana", "By week", "Astearen arabera")}</option><option value="month">{l("Por mes", "By month", "Hilabetearen arabera")}</option>
           </select>

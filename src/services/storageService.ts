@@ -50,15 +50,35 @@ const disposableCache = [
 ];
 
 export class StorageService {
-  static async setItem<T>(key: string, value: T): Promise<void> {
-    const encoded = typeof value === "string" ? value : JSON.stringify(value);
+  private static writeMirror(key: string, encoded: string): void {
     try {
       localStorage.setItem(key, encoded);
     } catch {
       this.clearNonEssentialLocalStorage();
       try { localStorage.setItem(key, encoded); } catch { /* IndexedDB can still persist this value. */ }
     }
+  }
+
+  static async setItem<T>(key: string, value: T): Promise<void> {
+    const encoded = typeof value === "string" ? value : JSON.stringify(value);
+    this.writeMirror(key, encoded);
     await writeToDatabase(key, store => { store.put(encoded, key); });
+  }
+
+  static mergeItem<T>(key: string, merge: (stored: T | null) => T): Promise<void> {
+    const mirror = merge(this.getItemSync<T>(key));
+    this.writeMirror(key, JSON.stringify(mirror));
+    return writeToDatabase(key, store => {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        try {
+          const saved = request.result === undefined ? null : parse<T>(request.result);
+          store.put(JSON.stringify(merge(saved)), key);
+        } catch {
+          store.transaction.abort();
+        }
+      };
+    });
   }
 
   static setItemSync<T>(key: string, value: T): void {

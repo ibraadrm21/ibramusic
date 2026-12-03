@@ -1,4 +1,5 @@
 import type { Album, Artist, Track } from "./musicApi";
+import { mergeListeningArchives, statsFor, unpackListeningArchive, withRecordedStats, type ListeningArchive } from "./listeningHistory.ts";
 import { trackTitleArtistKey } from "./catalog.ts";
 
 export type PlaylistCoverFit = "cover" | "contain" | "scale-down";
@@ -37,6 +38,7 @@ export interface Library {
   followedArtists: Artist[];
   themeSettings: ThemeSettings;
   accumulatedStats: ListeningStats;
+  listeningArchive?: ListeningArchive;
 }
 
 export interface ListenLaterEntry {
@@ -128,21 +130,75 @@ function mergeRecords<T extends { seconds: number; count: number }>(
   base: Record<string, T>, local: Record<string, T>, remote: Record<string, T>,
 ): Record<string, T> {
   return Object.fromEntries([...new Set([...Object.keys(remote), ...Object.keys(local)])].flatMap(key => {
-    const before = base[key];
-    const here = local[key];
-    const there = remote[key];
+    const before = Object.hasOwn(base, key) ? base[key] : undefined;
+    const here = Object.hasOwn(local, key) ? local[key] : undefined;
+    const there = Object.hasOwn(remote, key) ? remote[key] : undefined;
     if (before && (!here || !there)) return [];
-    if (!here || !there) return [[key, here ?? there]];
+    if (!here) return there ? [[key, there]] : [];
+    if (!there) return [[key, here]];
     const seconds = before ? there.seconds + here.seconds - before.seconds : Math.max(here.seconds, there.seconds);
     const count = before ? there.count + here.count - before.count : Math.max(here.count, there.count);
     return [[key, { ...there, seconds: Math.max(0, seconds), count: Math.max(0, count) }]];
   }));
 }
 
+export function mergeListeningStats(base: ListeningStats | undefined, local: ListeningStats, remote: ListeningStats): ListeningStats {
+  return {
+    totalSeconds: Math.max(0, base
+      ? remote.totalSeconds + local.totalSeconds - base.totalSeconds
+      : Math.max(remote.totalSeconds, local.totalSeconds)),
+    tracks: mergeRecords(base?.tracks ?? {}, local.tracks ?? {}, remote.tracks ?? {}),
+    artists: mergeRecords(base?.artists ?? {}, local.artists ?? {}, remote.artists ?? {}),
+  };
+}
+
+function adjustListeningStats(left: ListeningStats, right: ListeningStats, direction: 1 | -1): ListeningStats {
+  const adjust = (a: number, b: number) => Math.max(0, Math.round((a + direction * b) * 1000) / 1000);
+  function adjustRecords<T extends { seconds: number; count: number }>(a: Record<string, T>, b: Record<string, T>): Record<string, T> {
+    return Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap(key => {
+      const first = Object.hasOwn(a, key) ? a[key] : undefined;
+      const second = Object.hasOwn(b, key) ? b[key] : undefined;
+      const seconds = adjust(first?.seconds ?? 0, second?.seconds ?? 0);
+      const count = adjust(first?.count ?? 0, second?.count ?? 0);
+      return seconds || count ? [[key, { ...(first ?? second!), seconds, count }]] : [];
+    }));
+  }
+  return {
+    totalSeconds: adjust(left.totalSeconds, right.totalSeconds),
+    tracks: adjustRecords(left.tracks, right.tracks),
+    artists: adjustRecords(left.artists, right.artists),
+  };
+}
+
+function mergeArchiveStats(base: Partial<Library>, local: Library, remote: Partial<Library>, archive?: ListeningArchive): ListeningStats {
+  const localClear = local.listeningArchive?.clearedAt ?? 0;
+  const remoteClear = remote.listeningArchive?.clearedAt ?? 0;
+  const previous = (base.listeningArchive?.clearedAt ?? 0) === localClear ? base.accumulatedStats : undefined;
+  if (!archive || !remote.accumulatedStats) {
+    return remote.accumulatedStats
+      ? mergeListeningStats(previous, local.accumulatedStats, remote.accumulatedStats)
+      : local.accumulatedStats;
+  }
+
+  const recorded = statsFor(unpackListeningArchive(archive));
+  if (localClear === remoteClear && (!local.listeningArchive || !remote.listeningArchive)) {
+    return withRecordedStats(mergeListeningStats(previous, local.accumulatedStats, remote.accumulatedStats), recorded);
+  }
+
+  const residual = (totals: ListeningStats, source?: ListeningArchive) =>
+    source ? adjustListeningStats(totals, statsFor(unpackListeningArchive(source)), -1) : totals;
+  const here = residual(local.accumulatedStats, local.listeningArchive);
+  const there = residual(remote.accumulatedStats, remote.listeningArchive);
+  const undated = localClear > remoteClear ? here : remoteClear > localClear ? there
+    : mergeListeningStats(previous && residual(previous, base.listeningArchive), here, there);
+  return adjustListeningStats(undated, recorded, 1);
+}
+
 export function mergeLibrary(base: Partial<Library>, local: Library, remote: Partial<Library>): Library {
   const mergeEntry = <T,>(previous: T | undefined, here: T, there: T) => pick(previous, here, there);
-  const stats = remote.accumulatedStats;
-  const previousStats = base.accumulatedStats;
+  const listeningArchive = local.listeningArchive && remote.listeningArchive
+    ? mergeListeningArchives(local.listeningArchive, remote.listeningArchive)
+    : local.listeningArchive ?? remote.listeningArchive;
   const merged: Library = {
     savedAlbums: remote.savedAlbums ? mergeList(base.savedAlbums ?? [], local.savedAlbums ?? [], remote.savedAlbums, mergeEntry) : local.savedAlbums,
     deletedPlaylists: remote.deletedPlaylists ? mergeList(base.deletedPlaylists ?? [], local.deletedPlaylists ?? [], remote.deletedPlaylists, mergeEntry) : local.deletedPlaylists,
@@ -162,13 +218,8 @@ export function mergeLibrary(base: Partial<Library>, local: Library, remote: Par
       tracks: mergeList(before?.tracks ?? [], here.tracks, there.tracks, mergeEntry),
     })) : local.playlists,
     themeSettings: remote.themeSettings ? pick(base.themeSettings, local.themeSettings, remote.themeSettings) : local.themeSettings,
-    accumulatedStats: stats ? {
-      totalSeconds: Math.max(0, previousStats
-        ? stats.totalSeconds + local.accumulatedStats.totalSeconds - previousStats.totalSeconds
-        : Math.max(stats.totalSeconds, local.accumulatedStats.totalSeconds)),
-      tracks: mergeRecords(previousStats?.tracks ?? {}, local.accumulatedStats.tracks ?? {}, stats.tracks ?? {}),
-      artists: mergeRecords(previousStats?.artists ?? {}, local.accumulatedStats.artists ?? {}, stats.artists ?? {}),
-    } : local.accumulatedStats,
+    listeningArchive,
+    accumulatedStats: mergeArchiveStats(base, local, remote, listeningArchive),
   };
   if (merged.listenLater?.length) {
     merged.listenLater = pruneListenLater(merged.listenLater,

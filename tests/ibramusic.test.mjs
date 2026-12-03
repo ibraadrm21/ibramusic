@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { normalizeSearch, profileReleases, profileTracks, rankTracks } from "../src/services/catalog.ts";
-import { equalLibraryData, indexLibraryTracks, mergeLibrary, pruneListenLater } from "../src/services/librarySync.ts";
-import { statsFor } from "../src/services/listeningHistory.ts";
+import { mergeListeningStats, equalLibraryData, indexLibraryTracks, mergeLibrary, pruneListenLater } from "../src/services/librarySync.ts";
+import { packListeningArchive, statsFor, unpackListeningArchive, withRecordedStats } from "../src/services/listeningHistory.ts";
 import { parsePlaylistBackup } from "../src/services/libraryFiles.ts";
 import { ambientCoverPalette, coverBackground, desktopAmbientBackground, dominantCoverColor, readableCoverColors } from "../src/services/coverArt.ts";
 import { crossfadeVolumes } from "../src/services/crossfade.ts";
@@ -313,4 +313,94 @@ test("deep links retain Unicode metadata and validate a public media ID", async 
   const params = new URLSearchParams({ album: "123", title: "Álbum + sencillo", artistName: "Ibra" });
   assert.deepEqual(readMediaRoute(params), { album: { id: "123", title: "Álbum + sencillo", artist: "Ibra", thumbnail: "" } });
   assert.deepEqual(readMediaRoute(new URLSearchParams({ artist: "id" })), {});
+});
+
+test("lifetime listening totals preserve legacy history without counting dated plays twice", () => {
+  const song = { id: "song", artist: "Artist", title: "Song" };
+  const oldSong = { id: "old", artist: "Old Artist", title: "Old song" };
+  const recorded = statsFor([{ track: song, seconds: 60, completed: true }]);
+  const saved = statsFor([
+    { track: song, seconds: 60, completed: true },
+    { track: oldSong, seconds: 120, completed: true },
+  ]);
+  assert.equal(withRecordedStats(saved, recorded).totalSeconds, 180);
+  assert.equal(withRecordedStats(saved, recorded).tracks.song.count, 1);
+  assert.equal(withRecordedStats(saved, recorded).tracks.old.seconds, 120);
+  assert.equal(withRecordedStats(statsFor([]), recorded).totalSeconds, 60);
+});
+
+test("applying synced listening stats keeps playback buffered since the last snapshot", () => {
+  const track = { id: "song", artist: "Artist", title: "Song" };
+  const totals = (seconds, completed) => statsFor([{ track, seconds, completed }]);
+  const merged = mergeListeningStats(totals(25, false), totals(31, true), totals(85, true));
+  assert.equal(merged.totalSeconds, 91);
+  assert.equal(merged.tracks.song.count, 2);
+  assert.equal(merged.artists.Artist.seconds, 91);
+});
+
+const datedListen = (id, at, seconds, song = track("archive-song")) => ({
+  id, at: Date.parse(at), track: song, seconds, completed: seconds >= 30,
+});
+
+function libraryWithListening(entries, clearedAt = 0, undated = []) {
+  return {
+    ...library(),
+    listeningArchive: packListeningArchive(entries, clearedAt),
+    accumulatedStats: statsFor([...entries, ...undated]),
+  };
+}
+
+test("first sync restores old dated listens alongside recent activity and deduplicates playback updates", () => {
+  const oldest = datedListen("old", "2026-03-01", 46);
+  const recent = datedListen("recent", "2026-11-25", 20);
+  const advanced = { ...recent, seconds: 37, completed: true };
+  const undated = datedListen("undated", "2025-01-01", 61);
+  const local = libraryWithListening([recent]);
+  const remote = libraryWithListening([oldest, advanced], 0, [undated]);
+  const synced = mergeLibrary({}, local, remote);
+  assert.deepEqual(unpackListeningArchive(synced.listeningArchive), [oldest, advanced]);
+  assert.equal(synced.accumulatedStats.totalSeconds, 144);
+  assert.equal(synced.accumulatedStats.tracks[oldest.track.id].count, 3);
+  assert.ok(equalLibraryData(mergeLibrary(synced, synced, synced), synced));
+});
+
+test("cleared history stays deleted when an offline device uploads an older copy", () => {
+  const oldest = datedListen("old", "2026-03-01", 46);
+  const afterClear = datedListen("new", "2026-11-25", 33);
+  const clearedAt = Date.parse("2026-10-01");
+  const base = libraryWithListening([oldest]);
+  const offline = libraryWithListening([oldest, afterClear]);
+  const cleared = libraryWithListening([], clearedAt);
+  for (const [local, remote] of [[offline, cleared], [cleared, offline]]) {
+    const synced = mergeLibrary(base, local, remote);
+    assert.equal(synced.listeningArchive.clearedAt, clearedAt);
+    assert.deepEqual(unpackListeningArchive(synced.listeningArchive), [afterClear]);
+    assert.equal(synced.accumulatedStats.totalSeconds, 33);
+  }
+  const legacy = { ...offline, listeningArchive: undefined };
+  assert.equal(mergeLibrary(base, cleared, legacy).accumulatedStats.totalSeconds, 0);
+});
+
+test("uploading the first dated archive to a legacy account preserves existing totals without adding the same plays twice", () => {
+  const recent = datedListen("recent", "2026-11-25", 37);
+  const local = libraryWithListening([recent]);
+  const legacy = { ...local, listeningArchive: undefined };
+  const synced = mergeLibrary(legacy, local, legacy);
+  assert.equal(synced.accumulatedStats.totalSeconds, 37);
+  assert.deepEqual(unpackListeningArchive(synced.listeningArchive), [recent]);
+});
+
+test("restoring a compressed history retains dates past the old 5,000-event limit", () => {
+  const song = track("archive-song");
+  const start = Date.UTC(2025, 0, 1);
+  const remoteEvents = Array.from({ length: 5100 }, (_, index) => ({
+    id: String(index), at: start + index * 3_600_000, track: song, seconds: 40, completed: true,
+  }));
+  const remote = JSON.parse(JSON.stringify(libraryWithListening(remoteEvents)));
+  const restored = mergeLibrary({}, libraryWithListening([]), remote);
+  const entries = unpackListeningArchive(restored.listeningArchive);
+  assert.equal(Object.keys(restored.listeningArchive.tracks).length, 1);
+  assert.equal(entries.length, 5100);
+  assert.equal(entries[0].at, start);
+  assert.equal(restored.accumulatedStats.totalSeconds, 5100 * 40);
 });

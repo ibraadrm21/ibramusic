@@ -1,13 +1,23 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import { readFileSync } from 'node:fs'
 import { offline } from './build/offline'
+import { neonLibrary } from './build/neonLibrary'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, process.cwd(), ['VITE_NEON_LOCAL_AUTH_URL', 'DATABASE_URL'])
+  const plugins = [react(), offline()]
+  const useNeon = command === 'serve' && Boolean(env.VITE_NEON_LOCAL_AUTH_URL && env.DATABASE_URL_UNPOOLED)
+  if (useNeon) {
+    plugins.push(neonLibrary(env.VITE_NEON_LOCAL_AUTH_URL, env.DATABASE_URL_UNPOOLED))
+  }
+  return {
   base: './',
-  plugins: [react(), offline()],
+  cacheDir: useNeon ? 'node_modules/.vite-neon' : undefined,
+  plugins,
   define: {
+    'import.meta.env.VITE_VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV ?? ''),
     __APP_VERSION__: JSON.stringify(JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version),
   },
   server: {
@@ -195,5 +205,6 @@ export default defineConfig({
   build: {
     outDir: 'web-build',
     chunkSizeWarningLimit: 700
+  }
   }
 })

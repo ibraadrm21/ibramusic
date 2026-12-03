@@ -1,16 +1,17 @@
 import { localized, useLanguage } from "./LanguageContext";
-import React, { createContext, useContext, useState, useEffect, useRef, useMemo } from "react";
+import React, { createContext, useContext, useState, useEffect, useRef, useMemo, useCallback } from "react";
 import type { Track } from "../services/musicApi";
 import { getArtistsFromTrack, getYouTubeVideoId } from "../services/musicApi";
 import { supabase } from "../services/supabaseClient";
+import { accountAuth } from "../services/accountAuth";
 import { StorageService } from "../services/storageService";
 import { readTrackVersionPreference, trackVersionId } from "../services/explicitPreferences";
 import { downloadService } from "../services/downloadService";
 import { measure } from "../services/metrics";
 import { createLocalPlayback, equalizerPresets } from "../services/localPlayback";
 import { crossfadeVolumes } from "../services/crossfade";
-import type { ListeningStats } from "../services/librarySync";
-import { BACKLOG_LIMIT, LISTENING_HISTORY_KEY, type ListeningEntry } from "../services/listeningHistory";
+import { mergeListeningStats, type ListeningStats } from "../services/librarySync";
+import { LISTENING_STATS_KEY, LISTENING_HISTORY_KEY, statsFor, withRecordedStats, mergeListeningArchives, packListeningArchive, unpackListeningArchive, type ListeningArchive, type ListeningEntry } from "../services/listeningHistory";
 
 declare global {
   interface Window {
@@ -63,6 +64,14 @@ function withExplicitPreference(track: Track): Track {
 }
 
 const videoIdPattern = /^[a-zA-Z0-9_-]{11}$/;
+
+export interface SavedPlaybackQueue {
+  track: Track;
+  seconds: number;
+  upcoming: Track[];
+  manual: Track[];
+  playlistId: string | null;
+}
 
 function trackSourceKey(track: Track): string {
   const version = withExplicitPreference(track).isExplicit === true ? "explicit" : "clean";
@@ -184,12 +193,18 @@ interface AudioContextType {
   smartShuffle: boolean;
   setSmartShuffle: (value: boolean) => void;
   listeningEntries: ListeningEntry[];
+  listeningAccount: string | null | undefined;
+  listeningClearedAt: number;
+  setListeningAccount: (account: string | null) => void;
+  restoreListeningArchive: (account: string, archive: ListeningArchive, totals: ListeningStats) => void;
   clearListeningHistory: () => void;
   retryPlayback: () => void;
   chooseTrackSource: (track: Track, videoId: string) => void;
   getTrackSourceVideoId: (track: Track) => string | undefined;
   pauseForTrackPreview: () => () => void;
   undoQueue: (() => void) | null;
+  queueHistory: SavedPlaybackQueue[];
+  unavailableTracks: ReadonlySet<string>;
   nextTrack: () => void;
   prevTrack: () => void;
   seek: (time: number, isRemoteSync?: boolean) => void;
@@ -261,6 +276,14 @@ export const useAudioProgress = () => {
   }
   return context;
 };
+
+function listeningStorageKey(key: string, account: string | null) {
+  return account ? key + "_" + account : key;
+}
+
+function readListeningArchive(value: ListeningArchive | ListeningEntry[] | null): ListeningArchive {
+  return Array.isArray(value) || !value ? packListeningArchive(value ?? [], 0) : value;
+}
 
 export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { language } = useLanguage();
@@ -343,11 +366,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [currentUser, setCurrentUser] = useState<any>(null);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    accountAuth.getSession().then(({ data: { session } }) => {
       setCurrentUser(session?.user ?? null);
     });
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = accountAuth.onAuthStateChange((event, session) => {
       setCurrentUser(session?.user ?? null);
+      if (event === "SIGNED_OUT") setQueueHistory([]);
     });
     return () => subscription.unsubscribe();
   }, []);
@@ -357,17 +381,18 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (currentUser) {
       userNameRef.current = currentUser.user_metadata?.username || currentUser.email?.split("@")[0] || "User";
       userPfpRef.current = currentUser.user_metadata?.avatar_url || "";
-      clientIdRef.current = currentUser.id;
     } else {
       userNameRef.current = `User-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
       userPfpRef.current = "";
-      clientIdRef.current = Math.random().toString(36).substring(2, 11);
     }
   }, [currentUser]);
 
 
   // Listen Together Refs
   const channelRef = useRef<any>(null);
+  const roomJoinTimeout = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const roomHostId = useRef<string | null>(null);
+  const roomStateTime = useRef(0);
   const clientIdRef = useRef<string>(Math.random().toString(36).substring(2, 11));
   const userNameRef = useRef<string>(`User-${Math.random().toString(36).substring(2, 6).toUpperCase()}`);
   const userPfpRef = useRef<string>("");
@@ -449,55 +474,150 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [queue, currentIndex, currentTrack, userQueue, playlistQueue, originalPlaylistQueue, playlistIndex, history, currentTrackSource]);
 
-  const [accumulatedStats, setAccumulatedStats] = useState<ListeningStats>(() => {
-    const saved = localStorage.getItem("ibrastream_accumulated_stats");
-    try {
-      return saved ? JSON.parse(saved) : { totalSeconds: 0, tracks: {}, artists: {} };
-    } catch {
-      return { totalSeconds: 0, tracks: {}, artists: {} };
-    }
+  const [accumulatedStats, publishAccumulatedStats] = useState<ListeningStats>(() => {
+    return StorageService.getItemSync<ListeningStats>(LISTENING_STATS_KEY) ?? statsFor([]);
   });
 
   const [privateSession, setPrivateSession] = useState(() => sessionStorage.getItem("ibrastream_private_session") === "true");
   const [autoplay, setAutoplay] = useState(() => localStorage.getItem("ibrastream_autoplay") === "true");
-  const [listeningEntries, setListeningEntries] = useState<ListeningEntry[]>(() => StorageService.getItemSync<ListeningEntry[]>(LISTENING_HISTORY_KEY) ?? []);
-  const listeningEntriesRef = useRef(listeningEntries);
+  const [listeningEntries, setListeningEntries] = useState<ListeningEntry[]>(() => unpackListeningArchive(readListeningArchive(StorageService.getItemSync(LISTENING_HISTORY_KEY))));
+  const listeningEntriesRef = useRef([...listeningEntries]);
   const activeListenRef = useRef<ListeningEntry | null>(null);
   const listeningDirty = useRef(false);
   const positionSample = useRef<{ id: string; seconds: number; at: number } | null>(null);
-  const statisticsRef = useRef(accumulatedStats);
+  const statisticsRef = useRef(structuredClone(accumulatedStats));
+  const historyCleared = useRef(false);
+  const [historyReady, setHistoryReady] = useState(false);
+  const historyLoaded = useRef(false);
+  const publishedStats = useRef(accumulatedStats);
+  const scope = useRef<string | null>(null);
+  const [requestedAccount, setListeningAccount] = useState<string | null>(null);
+  const [listeningAccount, publishListeningAccount] = useState<string | null>();
+  const [listeningClearedAt, setListeningClearedAt] = useState(0);
+  const clearedAtRef = useRef(0);
+
+  const storeArchive = useCallback((archive: ListeningArchive) =>
+    StorageService.mergeItem<ListeningArchive | ListeningEntry[]>(listeningStorageKey(LISTENING_HISTORY_KEY, scope.current),
+      saved => mergeListeningArchives(readListeningArchive(saved), archive)), []);
+
+  const publishArchive = useCallback((archive: ListeningArchive) => {
+    const entries = unpackListeningArchive(archive);
+    const current = activeListenRef.current;
+    activeListenRef.current = current ? entries.find(entry => entry.id === current.id) ?? null : null;
+    listeningEntriesRef.current = entries;
+    setListeningEntries(entries.map(entry => ({ ...entry })));
+    clearedAtRef.current = archive.clearedAt;
+    setListeningClearedAt(archive.clearedAt);
+    return entries;
+  }, []);
+
+  const saveAccumulatedStats = useCallback((stats: ListeningStats) => {
+    statisticsRef.current = structuredClone(stats);
+    publishedStats.current = stats;
+    publishAccumulatedStats(stats);
+    return StorageService.setItem(listeningStorageKey(LISTENING_STATS_KEY, scope.current), stats);
+  }, []);
+
+  const setAccumulatedStats = useCallback<React.Dispatch<React.SetStateAction<ListeningStats>>>(update => {
+    const previous = publishedStats.current;
+    const incoming = typeof update === "function" ? update(previous) : update;
+    saveAccumulatedStats(mergeListeningStats(previous, statisticsRef.current, incoming));
+  }, [saveAccumulatedStats]);
 
   useEffect(() => {
     let active = true;
-    void StorageService.getItem<ListeningEntry[]>(LISTENING_HISTORY_KEY).then(saved => {
-      if (!active || !Array.isArray(saved) || listeningDirty.current) return;
-      listeningEntriesRef.current = saved.slice(-BACKLOG_LIMIT);
-      setListeningEntries(listeningEntriesRef.current);
+    void Promise.all([
+      StorageService.getItem<ListeningEntry[] | ListeningArchive>(LISTENING_HISTORY_KEY),
+      StorageService.getItem<ListeningStats>(LISTENING_STATS_KEY),
+    ]).then(([saved, totals]) => {
+      if (!active) return;
+      historyLoaded.current = true;
+      setHistoryReady(true);
+      publishListeningAccount(null);
+      if (historyCleared.current) return;
+      const archive = mergeListeningArchives(packListeningArchive(listeningEntriesRef.current, 0), readListeningArchive(saved));
+      const items = publishArchive(archive);
+      void storeArchive(archive);
+      const current = publishedStats.current;
+      const baseline = totals ? withRecordedStats(current, totals) : current;
+      const live = mergeListeningStats(current, statisticsRef.current, baseline);
+      saveAccumulatedStats(withRecordedStats(live, statsFor(items)));
     });
     return () => { active = false; };
-  }, []);
+  }, [publishArchive, saveAccumulatedStats, storeArchive]);
 
-  useEffect(() => { statisticsRef.current = accumulatedStats; }, [accumulatedStats]);
-
-  function flushListening() {
-    if (!listeningDirty.current) return;
+  const flushListening = useCallback(() => {
+    if (!listeningDirty.current || (!historyLoaded.current && !historyCleared.current)) return;
     listeningDirty.current = false;
-    const items = listeningEntriesRef.current.slice(-BACKLOG_LIMIT);
-    listeningEntriesRef.current = items;
-    StorageService.setItemSync(LISTENING_HISTORY_KEY, items);
-    StorageService.setItemSync("ibrastream_accumulated_stats", statisticsRef.current);
-    setListeningEntries([...items]);
-    setAccumulatedStats({ ...statisticsRef.current });
-  }
+    const items = listeningEntriesRef.current.map(entry => ({ ...entry }));
+    void storeArchive(packListeningArchive(items, clearedAtRef.current));
+    setListeningEntries(items);
+    void saveAccumulatedStats(statisticsRef.current);
+  }, [saveAccumulatedStats, storeArchive]);
 
   useEffect(() => {
     const timer = window.setInterval(flushListening, 10000);
+    const flushWhenHidden = () => { if (document.visibilityState === "hidden") flushListening(); };
+    document.addEventListener("visibilitychange", flushWhenHidden);
     window.addEventListener("pagehide", flushListening);
     return () => {
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", flushWhenHidden);
       window.removeEventListener("pagehide", flushListening);
     };
-  }, []);
+  }, [flushListening]);
+
+  useEffect(() => {
+    if (!historyReady) return;
+    if (scope.current === requestedAccount) {
+      publishListeningAccount(requestedAccount);
+      return;
+    }
+
+    let active = true;
+    flushListening();
+    const previous = scope.current;
+    const guest = previous === null && requestedAccount !== null
+      ? packListeningArchive(listeningEntriesRef.current, 0) : undefined;
+    const guestStats = guest ? publishedStats.current : undefined;
+    publishListeningAccount(undefined);
+    void Promise.all([
+      StorageService.getItem<ListeningArchive>(listeningStorageKey(LISTENING_HISTORY_KEY, requestedAccount)),
+      StorageService.getItem<ListeningStats>(listeningStorageKey(LISTENING_STATS_KEY, requestedAccount)),
+    ]).then(([stored, totals]) => {
+      if (!active) return;
+      const saved = readListeningArchive(stored);
+      const archive = guest ? mergeListeningArchives(guest, saved) : saved;
+      scope.current = requestedAccount;
+      activeListenRef.current = null;
+      positionSample.current = null;
+      const items = publishArchive(archive);
+      const baseline = totals ?? statsFor([]);
+      const migrated = guestStats && !archive.clearedAt ? withRecordedStats(baseline, guestStats) : baseline;
+      const writes = Promise.all([storeArchive(archive), saveAccumulatedStats(withRecordedStats(migrated, statsFor(items)))]);
+      if (guest) {
+        void writes.then(() => {
+          if (scope.current !== requestedAccount) return;
+          StorageService.setItemSync(LISTENING_HISTORY_KEY, packListeningArchive([], 0));
+          StorageService.setItemSync(LISTENING_STATS_KEY, statsFor([]));
+        });
+      }
+      publishListeningAccount(requestedAccount);
+    });
+    return () => { active = false; };
+  }, [requestedAccount, historyReady, flushListening, publishArchive, saveAccumulatedStats, storeArchive]);
+
+  const restoreListeningArchive = useCallback((account: string, incoming: ListeningArchive, totals: ListeningStats) => {
+    if (scope.current !== account) return;
+    const local = packListeningArchive(listeningEntriesRef.current, clearedAtRef.current);
+    const merged = mergeListeningArchives(local, incoming);
+    const entries = publishArchive(merged);
+    void storeArchive(merged);
+    if (merged.clearedAt > local.clearedAt) {
+      positionSample.current = null;
+      void saveAccumulatedStats(withRecordedStats(totals, statsFor(entries)));
+    }
+  }, [publishArchive, saveAccumulatedStats, storeArchive]);
 
   useEffect(() => {
     localStorage.setItem("ibrastream_autoplay", String(autoplay));
@@ -510,22 +630,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [privateSession]);
 
   function clearListeningHistory() {
+    historyCleared.current = true;
+    clearedAtRef.current = Date.now();
+    setListeningClearedAt(clearedAtRef.current);
     activeListenRef.current = null;
     positionSample.current = null;
     listeningDirty.current = false;
     listeningEntriesRef.current = [];
-    statisticsRef.current = { totalSeconds: 0, tracks: {}, artists: {} };
     setListeningEntries([]);
-    setAccumulatedStats(statisticsRef.current);
+    saveAccumulatedStats(statsFor([]));
     setHistory([]);
-    StorageService.setItemSync(LISTENING_HISTORY_KEY, []);
-    StorageService.setItemSync("ibrastream_accumulated_stats", statisticsRef.current);
+    void storeArchive(packListeningArchive([], clearedAtRef.current));
     void StorageService.removeItem("ibrastream_recently_played");
     window.dispatchEvent(new Event("ibrastream_history_updated"));
   }
 
   useEffect(() => {
-    if (!currentTrack || !isPlaying || privateSession) {
+    if (!currentTrack || !isPlaying || privateSession || (listeningAccount === undefined && historyLoaded.current)) {
       positionSample.current = null;
       return;
     }
@@ -545,7 +666,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     let entry = activeListenRef.current;
     if (!entry || entry.track.id !== currentTrack.id) {
-      entry = { id: crypto.randomUUID(), at, track: currentTrack, seconds: 0, completed: false };
+      entry = { id: crypto.randomUUID(), at: Math.max(at, clearedAtRef.current + 1), track: currentTrack, seconds: 0, completed: false };
       activeListenRef.current = entry;
       listeningEntriesRef.current.push(entry);
     }
@@ -553,9 +674,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     listeningDirty.current = true;
 
     const stats = statisticsRef.current;
-    const track = stats.tracks[currentTrack.id] ??= { track: currentTrack, seconds: 0, count: 0 };
-    const name = currentTrack.artist || "Artista desconocido";
-    const artist = stats.artists[name] ??= { name, thumbnail: currentTrack.thumbnail, seconds: 0, count: 0 };
+    const track = Object.hasOwn(stats.tracks, currentTrack.id) ? stats.tracks[currentTrack.id]
+      : stats.tracks[currentTrack.id] = { track: currentTrack, seconds: 0, count: 0 };
+    const name = currentTrack.artist || "Unknown Artist";
+    const artist = Object.hasOwn(stats.artists, name) ? stats.artists[name]
+      : stats.artists[name] = { name, thumbnail: currentTrack.thumbnail, seconds: 0, count: 0 };
     track.seconds += seconds;
     artist.seconds += seconds;
     stats.totalSeconds += seconds;
@@ -564,7 +687,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       track.count++;
       artist.count++;
     }
-  }, [currentTime, currentTrack, duration, isPlaying, privateSession]);
+  }, [currentTime, currentTrack, duration, isPlaying, privateSession, listeningAccount]);
+
+  useEffect(() => {
+    if (!isPlaying) flushListening();
+  }, [isPlaying, flushListening]);
 
   // Trigger pre-resolution of upcoming songs immediately in background (without aborting on re-render)
   useEffect(() => {
@@ -694,6 +821,22 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [undoQueue, setUndoQueue] = useState<(() => void) | null>(null);
+  const [queueHistory, setQueueHistory] = useState<SavedPlaybackQueue[]>([]);
+  const [unavailableTracks, setUnavailableTracks] = useState<ReadonlySet<string>>(
+    () => new Set(StorageService.getItemSync<string[]>("ibramusic_unavailable_sources") ?? []),
+  );
+  function markUnavailable(track: Track, unavailable: boolean) {
+    setUnavailableTracks(previous => {
+      if (previous.has(track.id) === unavailable) return previous;
+      const next = new Set(previous);
+      if (unavailable) next.add(track.id);
+      else next.delete(track.id);
+      return next;
+    });
+  }
+  useEffect(() => {
+    StorageService.setItemSync("ibramusic_unavailable_sources", [...unavailableTracks]);
+  }, [unavailableTracks]);
   const undoQueueTimer = useRef<number | undefined>(undefined);
   const [normalizeLocalAudio, setNormalizeLocalAudio] = useState(() => localStorage.getItem("ibrastream_normalize_local") === "true");
   const [equalizer, setEqualizer] = useState(() => {
@@ -952,6 +1095,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setIsLoading(false);
             loadedTrackId.current = null;
             playbackExpectedRef.current = false;
+            if (currentTrk && !roomIdRef.current && [100, 101, 150].includes(event.data)) {
+              markUnavailable(currentTrk, true);
+            }
             setPlaybackError(event.data === 150 || event.data === 101
               ? "Esta versión tiene restricciones de reproducción. Intenta con otra versión."
               : "No se pudo reproducir la pista.");
@@ -1463,10 +1609,24 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const playedCount = savedCount ? parseInt(savedCount, 10) : 0;
       if (playedCount >= 3) {
         showToast(localized(language, "Crea una cuenta para seguir escuchando", "Please create an account to continue listening", "Sortu kontu bat entzuten jarraitzeko"), "error");
-        window.dispatchEvent(new Event("ibrastream_force_login"));
         return;
       }
       localStorage.setItem("ibrastream_guest_tracks_played", String(playedCount + 1));
+    }
+
+    const previousTrack = currentTrackRef.current;
+    if (newQueue && previousTrack && !privateSession && !roomIdRef.current && !isRemoteSync && !savedUserQueue &&
+        (playingPlaylistId !== (playlistId ?? null) || newQueue.length !== originalPlaylistQueue.length ||
+          newQueue.some((item, index) => item.id !== originalPlaylistQueue[index]?.id)) &&
+        (playlistQueueRef.current.length > 0 || userQueueRef.current.length > 0)) {
+      const snapshot = {
+        track: previousTrack,
+        seconds: currentTimeRef.current,
+        upcoming: playlistQueueRef.current.slice(playlistIndexRef.current + 1),
+        manual: userQueueRef.current,
+        playlistId: playingPlaylistId,
+      };
+      setQueueHistory(previous => [snapshot, ...previous].slice(0, 3));
     }
 
     // Abort previous loading request if any
@@ -1850,6 +2010,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const sourceKey = trackSourceKey(track);
     StorageService.setItemSync(sourceKey, { videoId });
+    markUnavailable(track, false);
     failedVideoIdsRef.current.get(getResolutionKey(track))?.delete(videoId);
     fallbackRetriesRef.current.delete(track.id);
     invalidateTrackResolution(track.id);
@@ -2057,6 +2218,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         active.seekTo(time, true);
       }
     
+    positionSample.current = null;
     setCurrentTime(time);
 
     if ("mediaSession" in navigator && "setPositionState" in navigator.mediaSession && duration > 0) {
@@ -2408,15 +2570,31 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const liveQueue = useRef(addToQueue);
   useEffect(() => { liveQueue.current = addToQueue; });
 
+  // A room needs a live WebSocket. The SDK otherwise attempts a REST broadcast.
+  function connectedRoomChannel() {
+    const channel = channelRef.current;
+    return channel?.state === "joined" && supabase.realtime.isConnected() ? channel : null;
+  }
+
   function syncRoom() {
-    if (!channelRef.current || isHostRef.current) return;
-    void channelRef.current.send({ type: "broadcast", event: "request_state", payload: { requesterId: clientIdRef.current } });
+    if (isHostRef.current) return;
+    const channel = connectedRoomChannel();
+    if (!channel) {
+      showToast("La sala está reconectando. Inténtalo en unos segundos.", "info");
+      return;
+    }
+    void channel.send({ type: "broadcast", event: "request_state", payload: { requesterId: clientIdRef.current } });
     showToast("Sincronizando con el anfitrión…", "info");
   }
 
   function proposeRoomTrack(track: Track) {
-    if (!channelRef.current || isHostRef.current || track.id.startsWith("local-")) return;
-    void channelRef.current.send({
+    if (isHostRef.current || track.id.startsWith("local-")) return;
+    const channel = connectedRoomChannel();
+    if (!channel) {
+      showToast("La sala está reconectando. Inténtalo en unos segundos.", "info");
+      return;
+    }
+    void channel.send({
       type: "broadcast",
       event: "track_request",
       payload: { id: crypto.randomUUID(), proposer: userNameRef.current.slice(0, 60), track: {
@@ -2435,7 +2613,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }
 
   function transferRoom(id: string) {
-    const channel = channelRef.current;
+    const channel = connectedRoomChannel();
     if (!channel || !isHostRef.current || id === clientIdRef.current || !participants.some(item => item.id === id)) return;
     void channel.send({ type: "broadcast", event: "host_transfer", payload: { id } });
     isHostRef.current = false;
@@ -2444,10 +2622,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }
 
   const leaveRoom = () => {
+    clearTimeout(roomJoinTimeout.current);
+    roomHostId.current = null;
+    roomStateTime.current = 0;
     if (channelRef.current) {
-      channelRef.current.unsubscribe();
-      supabase.removeChannel(channelRef.current);
+      const channel = channelRef.current;
       channelRef.current = null;
+      void supabase.removeChannel(channel);
     }
     roomIdRef.current = null;
     isHostRef.current = false;
@@ -2461,8 +2642,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const closeRoom = () => {
-    if (channelRef.current && isHostRef.current) {
-      channelRef.current.send({
+    const channel = connectedRoomChannel();
+    if (channel && isHostRef.current) {
+      channel.send({
         type: "broadcast",
         event: "room_closed",
         payload: {}
@@ -2479,7 +2661,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const createRoom = () => {
     if (!currentUser) {
       showToast("Please login to create a Listen Together room", "error");
-      window.dispatchEvent(new Event("ibrastream_force_login"));
+      window.dispatchEvent(new Event("ibrastream_request_login"));
       return;
     }
     leaveRoom();
@@ -2495,16 +2677,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const joinRoom = (targetRoomId: string) => {
     if (!currentUser) {
       showToast("Please login to join a Listen Together room", "error");
-      window.dispatchEvent(new Event("ibrastream_force_login"));
+      window.dispatchEvent(new Event("ibrastream_request_login"));
       return;
     }
     if (!targetRoomId.trim()) return;
-    leaveRoom();
     const cleanId = targetRoomId.trim().toUpperCase();
     if (!/^[A-Z0-9]{6}$/.test(cleanId)) {
       showToast("El código de sala debe tener seis caracteres.", "error");
       return;
     }
+    leaveRoom();
     roomIdRef.current = cleanId;
     setRoomId(cleanId);
     setIsHost(false);
@@ -2515,22 +2697,31 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     myJoinedAtRef.current = Date.now();
     const channel = supabase.channel(roomName, {
       config: {
-        broadcast: { self: false },
+        broadcast: { self: false, ack: true },
         presence: { key: clientIdRef.current }
       }
     });
 
+    channelRef.current = channel;
+    const isCurrentChannel = () => channelRef.current === channel && roomIdRef.current === roomName;
+    if (!isHostRef.current) {
+      roomJoinTimeout.current = setTimeout(() => {
+        if (!isCurrentChannel() || roomHostId.current) return;
+        leaveRoom();
+        showToast("No se encontró al anfitrión. Comprueba el código y vuelve a intentarlo.", "error");
+      }, 12_000);
+    }
     channel
       .on("broadcast", { event: "state_change" }, (msg: any) => {
-        if (isHostRef.current) return;
-        handleRemoteState(msg.payload);
+        if (!isCurrentChannel() || isHostRef.current) return;
+        void handleRemoteState(msg.payload, isCurrentChannel);
       })
       .on("broadcast", { event: "request_state" }, (_msg: any) => {
-        if (!isHostRef.current) return;
+        if (!isCurrentChannel() || !isHostRef.current) return;
         broadcastState(undefined, undefined, currentTrackRef.current, true);
       })
       .on("broadcast", { event: "track_request" }, ({ payload }) => {
-        if (!isHostRef.current || roomIdRef.current !== roomName) return;
+        if (!isCurrentChannel() || !isHostRef.current) return;
         const request = payload as RoomTrackRequest;
         const track = request?.track;
         if (!track || typeof request.id !== "string" || typeof request.proposer !== "string" ||
@@ -2542,20 +2733,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         else setRoomRequests(items => [...items.filter(item => item.id !== request.id).slice(-19), request]);
       })
       .on("broadcast", { event: "host_transfer" }, ({ payload }) => {
-        if (roomIdRef.current !== roomName || payload.id !== clientIdRef.current) return;
+        if (!isCurrentChannel() || payload?.id !== clientIdRef.current) return;
         isHostRef.current = true;
         setIsHost(true);
         void channel.track({ name: userNameRef.current, pfp: userPfpRef.current, joinedAt: myJoinedAtRef.current, isHost: true });
         broadcastState(undefined, undefined, currentTrackRef.current, true);
       })
       .on("broadcast", { event: "room_closed" }, () => {
-        if (!isHostRef.current) {
-          showToast("Host has closed the room", "info");
+        if (isCurrentChannel() && !isHostRef.current) {
           leaveRoom();
+          showToast("Host has closed the room", "info");
         }
       });
 
     channel.on("presence", { event: "sync" }, () => {
+      if (!isCurrentChannel()) return;
       const state = channel.presenceState();
       const users: { id: string; name: string; pfp?: string; isHost?: boolean; joinedAt: number }[] = [];
       Object.keys(state).forEach(key => {
@@ -2574,10 +2766,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setParticipants(users);
 
       // Check if there is any active host in the presence list
-      const hasHost = users.some(u => u.isHost === true);
+      const host = users.find(u => u.isHost === true);
+      const previousHost = roomHostId.current;
+      if (host) roomHostId.current = host.id;
+      if (host && !previousHost) {
+        clearTimeout(roomJoinTimeout.current);
+        if (!isHostRef.current) void connectedRoomChannel()?.send({ type: "broadcast", event: "request_state", payload: {} });
+      }
       
       // If we have other users but no host, promote the oldest listener
-      if (users.length > 0 && !hasHost) {
+      if (previousHost && !host && users.length > 0 && !users.some(user => user.id === previousHost)) {
         const sorted = [...users].sort((a, b) => a.joinedAt - b.joinedAt);
         const oldest = sorted[0];
         
@@ -2600,7 +2798,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     channel.subscribe((status: string) => {
-      if (roomIdRef.current !== roomName) return;
+      if (!isCurrentChannel()) return;
       if (status === "SUBSCRIBED") {
         setIsConnected(true);
         const joinTime = myJoinedAtRef.current;
@@ -2612,19 +2810,24 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }).catch(() => {});
         showToast(`Connected to room ${roomName}`, "success");
         if (!isHostRef.current) {
-          channel.send({ type: "broadcast", event: "request_state", payload: { requesterId: clientIdRef.current } });
+          void connectedRoomChannel()?.send({ type: "broadcast", event: "request_state", payload: { requesterId: clientIdRef.current } });
         }
       } else {
         setIsConnected(false);
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          showToast("No se pudo conectar con la sala. Inténtalo de nuevo.", "error");
+        }
       }
     });
 
-    channelRef.current = channel;
   };
 
-  const handleRemoteState = async (payload: any) => {
+  const handleRemoteState = async (payload: any, isCurrentChannel: () => boolean) => {
+    if (!payload || !Number.isFinite(payload.timestamp) || !Number.isFinite(payload.position)
+      || payload.timestamp < roomStateTime.current || typeof payload.isPlaying !== "boolean") return;
     const { track, isPlaying: remoteIsPlaying, position, queue: remoteQueue, currentIndex: remoteCurrentIndex, timestamp, isManual } = payload;
-    if (!track) return;
+    if (!track || typeof track.id !== "string" || track.id.startsWith("local-")) return;
+    roomStateTime.current = timestamp;
 
     try {
       if (remoteQueue && Array.isArray(remoteQueue)) {
@@ -2638,16 +2841,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      if (!Number.isFinite(position) || !Number.isFinite(timestamp)) return;
       const latency = remoteIsPlaying ? Math.max(0, Math.min(5, (Date.now() - timestamp) / 1000)) : 0;
       const targetPosition = Math.max(0, Math.min(track.duration || Infinity, position + latency));
 
       if (!currentTrackRef.current || currentTrackRef.current.id !== track.id) {
-        if (remoteIsPlaying) {
-          targetSeekTimeRef.current = targetPosition;
-        } else {
-          targetSeekTimeRef.current = null;
-        }
+        targetSeekTimeRef.current = targetPosition;
         await playTrack(track, undefined, undefined, true);
       } else {
         const observed = getActivePlayer()?.getCurrentTime?.() ?? 0;
@@ -2662,7 +2860,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      if (remoteIsPlaying !== isPlayingRef.current) {
+      if (!isCurrentChannel() || timestamp !== roomStateTime.current) return;
+      if (!remoteIsPlaying || remoteIsPlaying !== isPlayingRef.current) {
         playbackExpectedRef.current = remoteIsPlaying;
         if (remoteIsPlaying) {
           getActivePlayer()?.playVideo?.();
@@ -2678,11 +2877,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const broadcastState = (customPosition?: number, forceIsPlaying?: boolean, customTrack?: Track | null, isManual = false) => {
-    if (!roomIdRef.current || !isHostRef.current || !channelRef.current) return;
+    if (!roomIdRef.current || !isHostRef.current) return;
+    const channel = connectedRoomChannel();
+    if (!channel) return;
     const trackToBroadcast = customTrack !== undefined ? customTrack : currentTrackRef.current;
     if (!trackToBroadcast) return;
 
-    channelRef.current.send({
+    void channel.send({
       type: "broadcast",
       event: "state_change",
       payload: {
@@ -2756,8 +2957,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     smartShuffle,
     setSmartShuffle,
     listeningEntries,
+    listeningAccount,
+    listeningClearedAt,
+    setListeningAccount,
+    restoreListeningArchive,
     clearListeningHistory,
     undoQueue,
+    queueHistory,
+    unavailableTracks,
     reorderQueue,
     toast,
     showToast,
@@ -2841,8 +3048,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     smartShuffle,
     setSmartShuffle,
     listeningEntries,
+    listeningAccount,
+    listeningClearedAt,
+    setListeningAccount,
+    restoreListeningArchive,
     clearListeningHistory,
     undoQueue,
+    queueHistory,
+    unavailableTracks,
     reorderQueue,
     toast,
     showToast,

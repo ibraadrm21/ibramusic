@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { X, Play, Pause, Share2, Sparkles, Clock, Music, User, RefreshCw, ArrowLeft, ArrowRight } from "lucide-react";
 import type { Track } from "../services/musicApi";
+import type { ListeningStats } from "../services/librarySync";
 import type { ListeningEntry } from "../services/listeningHistory";
-import { localDate } from "../services/listeningHistory";
+import { localDate, statsFor, withRecordedStats } from "../services/listeningHistory";
 import { localized, useLanguage } from "../context/LanguageContext";
 import { downloadFile } from "../services/libraryFiles";
 import { Modal } from "./Modal";
@@ -12,6 +13,7 @@ interface WrappedModalProps {
   isOpen: boolean;
   onClose: () => void;
   entries: ListeningEntry[];
+  accumulatedStats: ListeningStats;
   onSavePlaylist: (name: string, tracks: Track[]) => void;
 }
 
@@ -39,22 +41,23 @@ const PERSONALITIES = [
   }
 ];
 
-export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, entries, onSavePlaylist, onTrackContextMenu }) => {
+export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, entries, accumulatedStats, onSavePlaylist, onTrackContextMenu }) => {
   const { language } = useLanguage();
   const copy = (es: string, en: string, eu: string) => localized(language, es, en, eu);
   const [month, setMonth] = useState("all");
-  const [year, setYear] = useState(new Date().getFullYear());
+  const [year, setYear] = useState(String(new Date().getFullYear()));
   const years = [...new Set([new Date().getFullYear(), ...entries.map(item => new Date(item.at).getFullYear())])].sort((a, b) => b - a);
   const period = useMemo(() => entries.filter(item => {
     const date = new Date(item.at);
-    return date.getFullYear() === year && (month === "all" || date.getMonth() === Number(month));
+    return year === "all" || (date.getFullYear() === Number(year) && (month === "all" || date.getMonth() === Number(month)));
   }), [entries, year, month]);
-  const periodLabel = month === "all" ? String(year) : new Intl.DateTimeFormat(document.documentElement.lang, { month: "long", year: "numeric" }).format(new Date(year, Number(month), 1));
+  const lifetimeLabel = copy("Todo el tiempo", "All time", "Denbora guztia");
+  const periodLabel = year === "all" ? lifetimeLabel : month === "all" ? String(year) : new Intl.DateTimeFormat(document.documentElement.lang, { month: "long", year: "numeric" }).format(new Date(Number(year), Number(month), 1));
   const periodPicker = <div className="flex flex-wrap gap-2">
-    <select aria-label="Año" value={year} onChange={event => setYear(Number(event.target.value))} className="rounded-lg bg-brand-darkBg px-2 py-1 text-xs">{years.map(value => <option key={value}>{value}</option>)}</select>
-    <select aria-label="Mes" value={month} onChange={event => setMonth(event.target.value)} className="rounded-lg bg-brand-darkBg px-2 py-1 text-xs">
+    <select aria-label="Año" value={year} onChange={event => { setYear(event.target.value); setMonth("all"); }} className="rounded-lg bg-brand-darkBg px-2 py-1 text-xs"><option value="all">{lifetimeLabel}</option>{years.map(value => <option key={value}>{value}</option>)}</select>
+    <select disabled={year === "all"} aria-label="Mes" value={month} onChange={event => setMonth(event.target.value)} className="rounded-lg bg-brand-darkBg px-2 py-1 text-xs">
       <option value="all">{copy("Año completo", "Full year", "Urte osoa")}</option>
-      {Array.from({ length: 12 }, (_, index) => <option key={index} value={index}>{new Intl.DateTimeFormat(document.documentElement.lang, { month: "long" }).format(new Date(year, index, 1))}</option>)}
+      {Array.from({ length: 12 }, (_, index) => <option key={index} value={index}>{new Intl.DateTimeFormat(document.documentElement.lang, { month: "long" }).format(new Date(Number(year), index, 1))}</option>)}
     </select>
   </div>;
   const [currentSlide, setCurrentSlide] = useState(0);
@@ -68,45 +71,26 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
   const startTimeRef = useRef<number>(Date.now());
   const pausedProgressRef = useRef<number>(0);
 
-  const activeHistory = useMemo(() => period.map(item => item.track), [period]);
-
-  // Compute Stats
   const stats = useMemo(() => {
-    if (activeHistory.length === 0) return null;
+    const dated = statsFor(period);
+    const totals = year === "all" ? withRecordedStats(accumulatedStats, dated) : dated;
+    if (totals.totalSeconds <= 0 && !Object.keys(totals.tracks).length) return null;
 
-    // Total counts
-    const totalSongs = period.filter(item => item.completed).length;
-
-    // Track play counts
-    const trackCounts: Record<string, { track: Track; count: number }> = {};
-    activeHistory.forEach(track => {
-      if (!trackCounts[track.id]) {
-        trackCounts[track.id] = { track, count: 0 };
-      }
-      trackCounts[track.id].count += 1;
-    });
-
-    const topTracks = Object.values(trackCounts)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5);
-
-    // Artist play counts
-    const artistCounts: Record<string, { name: string; count: number; tracks: Track[] }> = {};
-    activeHistory.forEach(track => {
-      const artistName = track.artist || "Unknown Artist";
-      if (!artistCounts[artistName]) {
-        artistCounts[artistName] = { name: artistName, count: 0, tracks: [] };
-      }
-      artistCounts[artistName].count += 1;
-      artistCounts[artistName].tracks.push(track);
-    });
-
-    const topArtists = Object.values(artistCounts)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5);
-
-    const totalSeconds = period.reduce((sum, entry) => sum + entry.seconds, 0);
-    const totalMinutes = Math.floor(totalSeconds / 60);
+    const byPlays = (a: { count: number; seconds: number }, b: { count: number; seconds: number }) =>
+      b.count - a.count || b.seconds - a.seconds;
+    const tracks = Object.values(totals.tracks).sort(byPlays);
+    const totalSongs = tracks.reduce((sum, item) => sum + item.count, 0);
+    const topTracks = tracks.slice(0, 5);
+    const topSongsByArtist = new Map<string, Track>();
+    for (const { track } of tracks) {
+      const artist = track.artist || "Unknown Artist";
+      if (!topSongsByArtist.has(artist)) topSongsByArtist.set(artist, track);
+    }
+    const topArtists = Object.values(totals.artists).sort(byPlays).slice(0, 5).map(artist => ({
+      ...artist,
+      topSong: topSongsByArtist.get(artist.name),
+    }));
+    const totalMinutes = Math.floor(totals.totalSeconds / 60);
     const days = new Map<string, number>();
     const trend = new Map<string, number>();
     for (const entry of period) {
@@ -117,8 +101,8 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
     }
 
     // Personality classification
-    const uniqueTracks = Object.keys(trackCounts).length;
-    const diversityRatio = uniqueTracks / Math.max(1, activeHistory.length);
+    const uniqueTracks = tracks.filter(item => item.count > 0).length;
+    const diversityRatio = uniqueTracks / Math.max(1, totalSongs);
     
     let personality = PERSONALITIES[0]; // default Deep Diver
     if (diversityRatio > 0.6) {
@@ -134,6 +118,7 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
     return {
       totalSongs,
       totalMinutes,
+      hasUndatedTime: totals.totalSeconds - dated.totalSeconds >= 1,
       topTracks,
       topArtists,
       personality,
@@ -141,7 +126,7 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
       busiest: [...days].sort((a, b) => b[1] - a[1]).slice(0, 3),
       trend: [...trend].sort(([a], [b]) => a.localeCompare(b)),
     };
-  }, [activeHistory, period, month]);
+  }, [accumulatedStats, period, month, year]);
 
   // Handle slide progress
   useEffect(() => {
@@ -406,7 +391,7 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
                     <span className="w-6 text-center font-black text-amber-400 text-base">{idx + 1}</span>
                     <div className="flex-1 min-w-0">
                       <h4 className="font-bold text-sm text-white truncate">{item.name}</h4>
-                      <p className="text-[10px] text-gray-400 mt-0.5">Top song: {item.tracks[0]?.title || "N/A"}</p>
+                      <p className="text-[10px] text-gray-400 mt-0.5">Top song: {item.topSong?.title || "N/A"}</p>
                     </div>
                     <div className="shrink-0 text-right">
                       <span className="text-xs font-bold text-white bg-white/5 border border-white/10 px-2 py-1 rounded-lg">
@@ -499,7 +484,8 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
                 </div>
               </div>
 
-              <section className="w-full rounded-2xl border border-white/15 p-3 text-left text-xs">
+              {stats.hasUndatedTime && <p className="text-xs text-gray-300">{copy("El total incluye escuchas antiguas sin fecha.", "The total includes older listens without dates.", "Guztizkoak datarik gabeko entzunaldi zaharrak barne hartzen ditu.")}</p>}
+              {stats.busiest.length > 0 && <section className="w-full rounded-2xl border border-white/15 p-3 text-left text-xs">
                 <h3 className="mb-2 font-bold">{localized(language, "Días de mayor actividad", "Busiest days", "Jarduera handieneko egunak")}</h3>
                 {stats.busiest.map(([day, seconds]) => (
                   <p key={day}>{new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(new Date(day + "T12:00:00"))} · {Math.round(seconds / 60)} min</p>
@@ -510,7 +496,7 @@ export const WrappedModal: React.FC<WrappedModalProps> = ({ isOpen, onClose, ent
                     <li key={bucket} className="flex justify-between gap-2"><span>{bucket}</span><span>{Math.round(seconds / 60)} min</span></li>
                   ))}</ul>
                 </details>}
-              </section>
+              </section>}
 
               {/* Action buttons */}
               <div className="flex flex-wrap gap-2 mt-2 w-full">

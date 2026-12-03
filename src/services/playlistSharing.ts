@@ -1,5 +1,17 @@
 import { supabase } from "./supabaseClient";
 import type { Track } from "./musicApi";
+import { neonAuth } from "./accountAuth";
+
+export async function neonShare<T>(action: string, params: Record<string, string> = {}, body?: object): Promise<T> {
+  const token = await neonAuth?.getJWTToken(false);
+  const response = await fetch("/api/neon-shares?" + new URLSearchParams({ action, ...params }), {
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
+    ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error("The shared playlist is unavailable.");
+  return response.json();
+}
 
 export interface SharedPlaylist {
   id: string;
@@ -27,12 +39,14 @@ export function sharedPlaylistUrl(token: string): URL {
 }
 
 export async function loadSharedPlaylist(token: string): Promise<SharedPlaylist> {
+  if (neonAuth) return neonShare("read", { id: token });
   const result = await supabase.rpc("ibramusic_read_share", { token });
   if (result.error || !result.data) throw new Error("La lista no está disponible o no tienes acceso.");
   return result.data as SharedPlaylist;
 }
 
 export async function updateSharedPlaylist(row: SharedPlaylist, name: string, tracks: Track[]) {
+  if (neonAuth) return neonShare<number>("edit", { id: row.id }, { revision: row.revision, name, tracks: shareableTracks(tracks) });
   const { data, error } = await supabase.rpc("ibramusic_edit_share", {
     token: row.id, expected_revision: row.revision, next_name: name.trim(), next_tracks: shareableTracks(tracks),
   });
